@@ -17,14 +17,14 @@ class TestSparkPipeline(unittest.TestCase):
         cls.spark = SparkSessionManager.get_spark_session("TestSparkSuite")
         cls.lake = ParquetLakeManager()
         cls.generator = HistoricalOrbitalGenerator()
-        # Seed small dataset for tests
-        cls.generator.generate_and_save_dataset(total_records=2000, chunk_size=1000)
+        # Seed small chunked dataset for tests (verifies multi-chunk append)
+        cls.generator.generate_and_save_dataset(total_records=2000, chunk_size=750)
         cls.analytics = SparkOrbitalAnalytics()
 
     def test_spark_session_active(self):
         """Tests that SparkSession is active and healthy."""
         self.assertIsNotNone(self.spark)
-        self.assertEqual(self.spark.version.split(".")[0], "4" or "3")
+        self.assertIn(self.spark.version.split(".")[0], ("3", "4"))
 
     def test_parquet_lake_read(self):
         """Tests reading partitioned Parquet lake."""
@@ -50,6 +50,26 @@ class TestSparkPipeline(unittest.TestCase):
         res = self.analytics.execute_custom_sql("SELECT COUNT(*) as total FROM orbital_records")
         self.assertTrue(res["success"])
         self.assertEqual(len(res["data"]), 1)
+
+    def test_partition_pruning_benchmark(self):
+        """Tests partition-pruned Spark SQL query vs full-lake scan."""
+        res = self.analytics.get_partition_pruning_benchmark("LEO", "DEBRIS")
+        self.assertGreaterEqual(res["full_lake_records"], 2000)
+        self.assertGreaterEqual(res["pruned_scan_sec"], 0.0)
+
+    def test_real_constellation_ingestion(self):
+        """Tests real CelesTrak TLE + SATCAT + SGP4 ingestion into Parquet Lake."""
+        summary = self.generator.ingest_real_constellation_history(
+            group_key="stations",
+            max_satellites=5,
+            hours_back=2,
+            step_minutes=30,
+        )
+        self.assertEqual(summary["data_source"], "real_celestrak_sgp4")
+        self.assertGreater(summary["satellites_processed"], 0)
+        self.assertGreater(summary["generated_records"], 0)
+        # Re-seed synthetic dataset so lake has all regimes/types for any subsequent tests
+        self.generator.generate_and_save_dataset(total_records=2000, chunk_size=1000)
 
 
 if __name__ == "__main__":

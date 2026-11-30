@@ -22,19 +22,33 @@ class SparkOrbitalAnalytics:
     def __init__(self):
         self.spark = SparkSessionManager.get_spark_session()
         self.lake = ParquetLakeManager()
+        self._last_lake_signature: Optional[tuple] = None
         self._ensure_table_registered()
 
-    def _ensure_table_registered(self):
-        """Registers Parquet Lake as a temporary SQL view."""
+    def _get_lake_signature(self) -> tuple:
+        """Returns a lightweight (file_count, latest_mtime) signature of Parquet files on disk."""
+        if not self.lake.lake_dir.exists():
+            return (0, 0.0)
+        files = list(self.lake.lake_dir.rglob("*.parquet"))
+        if not files:
+            return (0, 0.0)
+        return (len(files), max(f.stat().st_mtime for f in files))
+
+    def _ensure_table_registered(self, force: bool = False):
+        """Registers Parquet Lake as a temporary SQL view only when the lake has changed."""
+        sig = self._get_lake_signature()
+        if not force and sig == self._last_lake_signature and sig[0] > 0:
+            return
         try:
             df = self.lake.read_lake()
             df.createOrReplaceTempView("orbital_records")
+            self._last_lake_signature = sig
         except Exception as e:
             logger.warning(f"Could not register temporary view orbital_records: {e}")
 
-    def refresh_view(self):
-        """Refreshes the temporary view after new data is written."""
-        self._ensure_table_registered()
+    def refresh_view(self, force: bool = False):
+        """Refreshes the temporary view if new data was written (or when forced)."""
+        self._ensure_table_registered(force=force)
 
     def get_regime_and_type_distribution(self) -> pd.DataFrame:
         """
@@ -155,3 +169,35 @@ class SparkOrbitalAnalytics:
                 "execution_time_sec": round(elapsed, 4),
                 "error": str(e),
             }
+
+    def get_partition_pruning_benchmark(
+        self, orbit_regime: str = "LEO", object_type: str = "DEBRIS"
+    ) -> Dict[str, Any]:
+        """
+        Compares execution latency between a full-lake Spark SQL scan and a
+        partition-pruned query filtering on (orbit_regime, object_type).
+        """
+        self.refresh_view()
+
+        t0 = time.time()
+        full_count = self.spark.sql("SELECT COUNT(*) FROM orbital_records").collect()[0][0]
+        full_scan_sec = time.time() - t0
+
+        t1 = time.time()
+        pruned_row = self.spark.sql(
+            f"""
+            SELECT COUNT(*) as cnt, ROUND(AVG(altitude_km), 2) as avg_alt
+            FROM orbital_records
+            WHERE orbit_regime = '{orbit_regime}' AND object_type = '{object_type}'
+            """
+        ).collect()[0]
+        pruned_scan_sec = time.time() - t1
+
+        return {
+            "full_lake_records": int(full_count),
+            "full_scan_sec": round(full_scan_sec, 4),
+            "pruned_filter": f"orbit_regime='{orbit_regime}' AND object_type='{object_type}'",
+            "pruned_records": int(pruned_row["cnt"]),
+            "pruned_avg_altitude_km": float(pruned_row["avg_alt"] or 0.0),
+            "pruned_scan_sec": round(pruned_scan_sec, 4),
+        }
