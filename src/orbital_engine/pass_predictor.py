@@ -7,10 +7,16 @@ Loss of Signal (LOS), compass trajectories, and optical visibility determination
 
 import math
 from datetime import datetime, timezone, timedelta
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
 
-from src.orbital_engine.sgp4_engine import SGP4Engine
+from scipy.optimize import brentq, minimize_scalar
+
+from src.orbital_engine.sgp4_engine import SGP4Engine, to_utc
 from src.orbital_engine.solar_calculator import SolarCalculator
+
+TRAJECTORY_STEP_SEC = 15
+# Caps sky-chart samples for very long passes (e.g. GEO objects that never set)
+MAX_TRAJECTORY_SAMPLES = 360
 
 
 def azimuth_to_compass(az_deg: float) -> str:
@@ -44,13 +50,14 @@ class PassPredictor:
         """
         if start_dt is None:
             start_dt = datetime.now(timezone.utc)
-        elif start_dt.tzinfo is None:
-            start_dt = start_dt.replace(tzinfo=timezone.utc)
+        else:
+            start_dt = to_utc(start_dt)
 
         total_seconds = int(duration_days * 86400)
         passes: List[Dict[str, Any]] = []
 
         in_pass = False
+        aos_inside_window = False
         current_pass_points: List[Dict[str, Any]] = []
         pass_index = 1
 
@@ -63,7 +70,9 @@ class PassPredictor:
 
             if el >= 0.0:
                 # Satellite is above physical horizon
-                in_pass = True
+                if not in_pass:
+                    in_pass = True
+                    aos_inside_window = t > start_dt
                 sol_info = SolarCalculator.evaluate_pass_visibility(
                     obs_lat, obs_lon, topo["sat_lat"], topo["sat_lon"], topo["sat_alt_km"], t
                 )
@@ -77,33 +86,88 @@ class PassPredictor:
                     "sat_alt_km": topo["sat_alt_km"],
                     **sol_info,
                 })
-            else:
-                if in_pass and len(current_pass_points) > 1:
-                    # Pass completed -> process and record if max elevation >= min_elevation_deg
-                    max_pt = max(current_pass_points, key=lambda p: p["elevation"])
-                    if max_pt["elevation"] >= min_elevation_deg:
-                        pass_dict = self._format_pass_record(
-                            pass_index, current_pass_points, obs_lat, obs_lon, obs_alt_m
-                        )
-                        passes.append(pass_dict)
-                        pass_index += 1
+            elif in_pass:
+                # Pass completed (any number of samples) -> always close it so it never merges with the next one
+                pass_dict = self._format_pass_record(
+                    pass_index, current_pass_points, obs_lat, obs_lon, obs_alt_m,
+                    min_elevation_deg=min_elevation_deg,
+                    coarse_step_sec=coarse_step_sec,
+                    refine_aos=aos_inside_window,
+                    refine_los=True,
+                )
+                if pass_dict is not None:
+                    passes.append(pass_dict)
+                    pass_index += 1
 
-                    in_pass = False
-                    current_pass_points = []
+                in_pass = False
+                current_pass_points = []
 
             # Step forward
             t += timedelta(seconds=coarse_step_sec)
 
-        # Handle edge case where last pass extends beyond end_dt
-        if in_pass and len(current_pass_points) > 1:
-            max_pt = max(current_pass_points, key=lambda p: p["elevation"])
-            if max_pt["elevation"] >= min_elevation_deg:
-                pass_dict = self._format_pass_record(
-                    pass_index, current_pass_points, obs_lat, obs_lon, obs_alt_m
-                )
+        # Handle edge case where last pass extends beyond end_dt (LOS truncated at window end)
+        if in_pass:
+            pass_dict = self._format_pass_record(
+                pass_index, current_pass_points, obs_lat, obs_lon, obs_alt_m,
+                min_elevation_deg=min_elevation_deg,
+                coarse_step_sec=coarse_step_sec,
+                refine_aos=aos_inside_window,
+                refine_los=False,
+            )
+            if pass_dict is not None:
                 passes.append(pass_dict)
 
         return passes
+
+    def _elevation_at(self, dt: datetime, obs_lat: float, obs_lon: float, obs_alt_m: float) -> float:
+        return self.engine.get_elevation_deg(dt, obs_lat, obs_lon, obs_alt_m)
+
+    def _find_horizon_crossing(
+        self,
+        t_above: datetime,
+        t_below: datetime,
+        obs_lat: float,
+        obs_lon: float,
+        obs_alt_m: float,
+    ) -> datetime:
+        """Root-finds the instant (to ~0.1 s) where elevation crosses 0 deg between two coarse samples."""
+        span = (t_below - t_above).total_seconds()
+
+        def f(offset_sec: float) -> float:
+            return self._elevation_at(t_above + timedelta(seconds=offset_sec), obs_lat, obs_lon, obs_alt_m)
+
+        f_above, f_below = f(0.0), f(span)
+        if f_above < 0.0 or f_below >= 0.0:
+            return t_above
+        root = brentq(f, min(0.0, span), max(0.0, span), xtol=0.1)
+        return t_above + timedelta(seconds=root)
+
+    def _find_culmination(
+        self,
+        tca_guess: datetime,
+        lo_dt: datetime,
+        hi_dt: datetime,
+        obs_lat: float,
+        obs_lon: float,
+        obs_alt_m: float,
+    ) -> Tuple[datetime, float]:
+        """Maximizes elevation (to ~0.1 s) within [lo_dt, hi_dt] around the coarse maximum."""
+        best_dt = tca_guess
+        best_el = self._elevation_at(tca_guess, obs_lat, obs_lon, obs_alt_m)
+        span = (hi_dt - lo_dt).total_seconds()
+        if span <= 0.1:
+            return best_dt, best_el
+
+        res = minimize_scalar(
+            lambda s: -self._elevation_at(lo_dt + timedelta(seconds=s), obs_lat, obs_lon, obs_alt_m),
+            bounds=(0.0, span),
+            method="bounded",
+            options={"xatol": 0.1},
+        )
+        if res.success and -res.fun > best_el:
+            best_dt = lo_dt + timedelta(seconds=float(res.x))
+            best_el = float(-res.fun)
+        return best_dt, best_el
 
     def _format_pass_record(
         self,
@@ -112,33 +176,61 @@ class PassPredictor:
         obs_lat: float,
         obs_lon: float,
         obs_alt_m: float,
-    ) -> Dict[str, Any]:
-        """Refines timestamps and generates trajectory representation for a pass."""
-        start_pt = points[0]
-        end_pt = points[-1]
+        min_elevation_deg: float = 0.0,
+        coarse_step_sec: int = 60,
+        refine_aos: bool = True,
+        refine_los: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Refines AOS/TCA/LOS timestamps and generates trajectory representation for a pass.
+        Returns None if the refined maximum elevation is below `min_elevation_deg`.
+        """
+        step = timedelta(seconds=coarse_step_sec)
         max_pt = max(points, key=lambda p: p["elevation"])
 
-        aos_dt: datetime = start_pt["dt"]
-        tca_dt: datetime = max_pt["dt"]
-        los_dt: datetime = end_pt["dt"]
+        aos_dt: datetime = points[0]["dt"]
+        los_dt: datetime = points[-1]["dt"]
+        if refine_aos:
+            aos_dt = self._find_horizon_crossing(aos_dt, aos_dt - step, obs_lat, obs_lon, obs_alt_m)
+        if refine_los:
+            los_dt = self._find_horizon_crossing(los_dt, los_dt + step, obs_lat, obs_lon, obs_alt_m)
 
-        # Refine TCA using 5-second sampling around maximum
-        fine_max_el = max_pt["elevation"]
-        fine_tca_dt = tca_dt
-        for offset_sec in range(-60, 65, 5):
-            test_dt = tca_dt + timedelta(seconds=offset_sec)
-            test_topo = self.engine.get_topocentric_coordinates(test_dt, obs_lat, obs_lon, obs_alt_m)
-            if test_topo["elevation_deg"] > fine_max_el:
-                fine_max_el = test_topo["elevation_deg"]
-                fine_tca_dt = test_dt
+        fine_tca_dt, fine_max_el = self._find_culmination(
+            max_pt["dt"],
+            max(aos_dt, max_pt["dt"] - step),
+            min(los_dt, max_pt["dt"] + step),
+            obs_lat, obs_lon, obs_alt_m,
+        )
+        if fine_max_el < min_elevation_deg:
+            return None
 
-        duration_sec = int((los_dt - aos_dt).total_seconds())
+        aos_topo = self.engine.get_topocentric_coordinates(aos_dt, obs_lat, obs_lon, obs_alt_m)
+        tca_topo = self.engine.get_topocentric_coordinates(fine_tca_dt, obs_lat, obs_lon, obs_alt_m)
+        los_topo = self.engine.get_topocentric_coordinates(los_dt, obs_lat, obs_lon, obs_alt_m)
 
-        # Generate smooth trajectory every 15s for sky charts
+        if "sat_lat" in tca_topo:
+            tca_vis = SolarCalculator.evaluate_pass_visibility(
+                obs_lat, obs_lon, tca_topo["sat_lat"], tca_topo["sat_lon"], tca_topo["sat_alt_km"], fine_tca_dt
+            )
+        else:
+            tca_vis = max_pt
+
+        duration_sec = int(round((los_dt - aos_dt).total_seconds()))
+
+        # Trajectory for sky charts every 15s (coarser for very long passes), always including the LOS endpoint
+        sample_step_sec = max(TRAJECTORY_STEP_SEC, math.ceil(duration_sec / MAX_TRAJECTORY_SAMPLES))
         trajectory_samples = []
+        sample_times = []
         cur_t = aos_dt
-        while cur_t <= los_dt:
+        while cur_t < los_dt:
+            sample_times.append(cur_t)
+            cur_t += timedelta(seconds=sample_step_sec)
+        sample_times.append(los_dt)
+        for cur_t in sample_times:
             tp = self.engine.get_topocentric_coordinates(cur_t, obs_lat, obs_lon, obs_alt_m)
+            if "sat_lat" not in tp:
+                # SGP4 propagation failed at this instant (e.g. decayed object) -> skip sample
+                continue
             vis = SolarCalculator.evaluate_pass_visibility(
                 obs_lat, obs_lon, tp["sat_lat"], tp["sat_lon"], tp["sat_alt_km"], cur_t
             )
@@ -150,10 +242,10 @@ class PassPredictor:
                 "range_km": tp["range_km"],
                 "is_visual": vis["is_visually_visible"],
             })
-            cur_t += timedelta(seconds=15)
 
         # Check if pass has any visually visible segment
         is_visual_pass = any(p["is_visually_visible"] for p in points)
+        freshness = self.engine.assess_tle_freshness(fine_tca_dt)
 
         return {
             "pass_id": pass_id,
@@ -164,15 +256,22 @@ class PassPredictor:
             "duration_minutes": round(duration_sec / 60.0, 1),
             "duration_seconds": duration_sec,
             "max_elevation_deg": round(fine_max_el, 1),
-            "start_azimuth_deg": round(start_pt["azimuth"], 1),
-            "start_compass": azimuth_to_compass(start_pt["azimuth"]),
-            "max_azimuth_deg": round(max_pt["azimuth"], 1),
-            "max_compass": azimuth_to_compass(max_pt["azimuth"]),
-            "end_azimuth_deg": round(end_pt["azimuth"], 1),
-            "end_compass": azimuth_to_compass(end_pt["azimuth"]),
+            "start_azimuth_deg": round(aos_topo["azimuth_deg"], 1),
+            "start_compass": azimuth_to_compass(aos_topo["azimuth_deg"]),
+            "max_azimuth_deg": round(tca_topo["azimuth_deg"], 1),
+            "max_compass": azimuth_to_compass(tca_topo["azimuth_deg"]),
+            "end_azimuth_deg": round(los_topo["azimuth_deg"], 1),
+            "end_compass": azimuth_to_compass(los_topo["azimuth_deg"]),
             "is_visual": is_visual_pass,
             "visibility_type": "Visual Pass (Visible to Naked Eye/Binoculars)" if is_visual_pass else "Radio / Daylight Pass",
-            "twilight_condition": max_pt.get("twilight_category", "Daylight"),
-            "solar_elevation_at_max": max_pt.get("solar_elevation_deg", 0.0),
+            "twilight_condition": tca_vis.get("twilight_category", "Daylight"),
+            "solar_elevation_at_max": tca_vis.get("solar_elevation_deg", 0.0),
+            # AOS/LOS are clipped to the prediction window when the object was already up / still up
+            "aos_truncated": not refine_aos,
+            "los_truncated": not refine_los,
+            "always_above_horizon": not refine_aos and not refine_los,
+            "tle_epoch_utc": freshness["tle_epoch_utc"],
+            "tle_age_days": freshness["tle_age_days"],
+            "tle_status": freshness["tle_status"],
             "trajectory": trajectory_samples,
         }

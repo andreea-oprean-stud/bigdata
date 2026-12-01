@@ -175,6 +175,7 @@ if not tle_data:
 
 sat_engine = SGP4Engine(tle_data["line1"], tle_data["line2"], name=tle_data.get("name", f"SAT-{current_norad_id}"))
 sat_name = tle_data.get("name", f"SAT-{current_norad_id}")
+tle_freshness = sat_engine.assess_tle_freshness()
 
 
 # ---------------- MAIN HEADER ---------------- #
@@ -260,10 +261,14 @@ with tabs[0]:
         st.code(f"{tle_data['line1']}\n{tle_data['line2']}", language="text")
     with tle_col2:
         st.info(
+            f"**TLE Epoch:** {tle_freshness['tle_epoch_utc']} UTC ({tle_freshness['tle_age_days']} days old, "
+            f"**{tle_freshness['tle_status']}**)\n\n"
             f"**Footprint Radius:** {current_pos['footprint_radius_km']:.0f} km\n\n"
             f"**Sunlit Status:** {'☀️ Sunlit' if sol_vis['satellite_sunlit'] else '🌑 Eclipse / Shadow'}\n\n"
             f"**Observer Sky:** {sol_vis['twilight_category']} (Solar El: {sol_vis['solar_elevation_deg']:.1f}°)"
         )
+    if tle_freshness["tle_warning"]:
+        st.warning(tle_freshness["tle_warning"])
 
 
 # =========================================================================
@@ -298,6 +303,10 @@ with tabs[1]:
         st.warning(f"No passes above {min_el_threshold}° elevation found for {sat_name} in the next {lookahead_days} days.")
     else:
         st.success(f"Found **{len(pass_list)}** upcoming passes for **{sat_name}** over **{obs_name}**!")
+        if any(p["always_above_horizon"] for p in pass_list):
+            st.info(f"{sat_name} stays above the horizon for the whole prediction window (geostationary-like orbit).")
+        if any(p["tle_status"] != "FRESH" for p in pass_list):
+            st.warning("Some passes are predicted far from the TLE epoch; see the 'TLE' column for reliability.")
 
         # Summary Table
         table_rows = []
@@ -311,6 +320,7 @@ with tabs[1]:
                 "Duration": f"{p['duration_minutes']} min",
                 "Trajectory (Rise → Set)": f"{p['start_compass']} ({p['start_azimuth_deg']}°) → {p['end_compass']} ({p['end_azimuth_deg']}°)",
                 "Type": "✨ Visual (Visible)" if p["is_visual"] else "📻 Radio / Day",
+                "TLE": f"{p['tle_status']} ({p['tle_age_days']} d)",
             })
         st.dataframe(pd.DataFrame(table_rows), use_container_width=True)
 
@@ -651,6 +661,12 @@ with tabs[5]:
         vm2.metric("MAE Longitude Residual", f"{m['mae_longitude_deg']}°")
         vm3.metric("MAE Altitude Residual", f"{m['mae_altitude_km']} km")
         vm4.metric("MAE Elevation Residual", f"{m['mae_elevation_deg']}°")
+
+        rm1, rm2, rm3, rm4 = st.columns(4)
+        rm1.metric("RMSE Latitude Residual", f"{m['rmse_latitude_deg']}°")
+        rm2.metric("RMSE Longitude Residual", f"{m['rmse_longitude_deg']}°")
+        rm3.metric("RMSE Altitude Residual", f"{m['rmse_altitude_km']} km")
+        rm4.metric("RMSE Elevation Residual", f"{m['rmse_elevation_deg']}°")
 
         st.markdown("#### 📋 Position Residuals Comparison Table")
         st.dataframe(val_res["comparison_df"], use_container_width=True)

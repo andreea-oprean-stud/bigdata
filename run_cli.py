@@ -42,6 +42,11 @@ def main():
         engine = SGP4Engine(tle["line1"], tle["line2"], name=tle.get("name", "SAT"))
         predictor = PassPredictor(engine)
 
+        freshness = engine.assess_tle_freshness()
+        print(f"TLE epoch: {freshness['tle_epoch_utc']} UTC (age {freshness['tle_age_days']} days, {freshness['tle_status']})")
+        if freshness["tle_warning"]:
+            print(f"⚠️  {freshness['tle_warning']}")
+
         passes = predictor.predict_passes(
             obs["lat"], obs["lon"], obs["alt"], duration_days=args.days, min_elevation_deg=args.min_elevation
         )
