@@ -28,6 +28,7 @@ from src.big_data_pipeline.spark_manager import SparkSessionManager
 from src.big_data_pipeline.parquet_lake import ParquetLakeManager, ORBITAL_RECORD_SCHEMA
 from src.orbital_engine.sgp4_engine import SGP4Engine, EARTH_RADIUS_KM
 from src.orbital_engine.solar_calculator import SolarCalculator
+from src.orbital_engine.orbit_regime import classify_orbit_regime
 from src.data_ingestion.celestrak_client import CelesTrakClient
 from src.data_ingestion.sample_data_loader import SAMPLE_TLES, get_sample_satcat_records
 
@@ -181,21 +182,8 @@ class HistoricalOrbitalGenerator:
 
     @staticmethod
     def _classify_orbit_regime(altitude_km: float, apogee_km: Optional[float] = None, perigee_km: Optional[float] = None) -> str:
-        """Classifies an object into LEO, MEO, GEO, or HEO based on orbital altitude/eccentricity."""
-        if apogee_km is not None and perigee_km is not None and apogee_km > 0 and perigee_km > 0:
-            if (apogee_km - perigee_km) > 10000 and perigee_km < 5000:
-                return "HEO"
-            mean_alt = 0.5 * (apogee_km + perigee_km)
-        else:
-            mean_alt = altitude_km
-
-        if mean_alt < 2000:
-            return "LEO"
-        if 34000 <= mean_alt <= 37500:
-            return "GEO"
-        if mean_alt > 37500:
-            return "HEO"
-        return "MEO"
+        """Classifies an object into LEO, MEO, GEO, or HEO (delegates to the shared orbital-engine classifier)."""
+        return classify_orbit_regime(apogee_km=apogee_km, perigee_km=perigee_km, altitude_km=altitude_km)
 
     @staticmethod
     def _normalize_object_type(raw_type: Optional[str]) -> str:

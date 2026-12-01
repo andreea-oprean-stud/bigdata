@@ -304,7 +304,7 @@ def create_pass_elevation_profile(trajectory_points: List[Dict[str, Any]], sat_n
             title="Slant Range (km)",
             overlaying="y",
             side="right",
-            gridcolor="transparent",
+            gridcolor="rgba(0,0,0,0)",
             color="#ff9900",
         ),
         legend=dict(font=dict(color="white"), orientation="h", y=1.1),

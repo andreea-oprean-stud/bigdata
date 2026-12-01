@@ -7,6 +7,8 @@ import math
 from typing import Dict, List, Tuple, Any, Optional
 import pandas as pd
 
+from src.orbital_engine.orbit_regime import classify_orbit_regime
+
 
 class DataQualityValidator:
     """Validates orbital data, TLEs, and catalog schemas."""
@@ -151,23 +153,14 @@ class DataQualityValidator:
             if text_col in cleaned.columns:
                 cleaned[text_col] = cleaned[text_col].fillna("UNKNOWN").astype(str).str.strip()
 
-        # Classify orbital regime (LEO, MEO, GEO, HEO)
+        # Classify orbital regime (LEO, MEO, GEO, HEO) with the shared orbital-engine classifier
         if "perigee_km" in cleaned.columns and "apogee_km" in cleaned.columns:
-            def get_regime(row):
-                p = row.get("perigee_km")
-                a = row.get("apogee_km")
-                if pd.isna(p) or pd.isna(a):
-                    return "UNKNOWN"
-                if a <= 2000:
-                    return "LEO"
-                elif 35000 <= a <= 36500 and 35000 <= p <= 36500:
-                    return "GEO"
-                elif 2000 < p and a < 35000:
-                    return "MEO"
-                elif a >= 35000:
-                    return "HEO"
-                return "OTHER"
-
-            cleaned["orbit_regime"] = cleaned.apply(get_regime, axis=1)
+            cleaned["orbit_regime"] = [
+                classify_orbit_regime(apogee_km=a, perigee_km=p)
+                for a, p in zip(
+                    pd.to_numeric(cleaned["apogee_km"], errors="coerce"),
+                    pd.to_numeric(cleaned["perigee_km"], errors="coerce"),
+                )
+            ]
 
         return cleaned

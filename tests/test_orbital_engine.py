@@ -266,6 +266,36 @@ class TestTleFreshness(unittest.TestCase):
             self.assertGreater(p["tle_age_days"], 5.0)
 
 
+class TestOrbitRegimeClassifier(unittest.TestCase):
+    """One classifier for SATCAT cleaning, lake ingestion and the SGP4 engine."""
+
+    def test_regimes(self):
+        from src.orbital_engine.orbit_regime import classify_orbit_regime
+
+        cases = {
+            (420.0, 415.0): "LEO",          # ISS
+            (20300.0, 20100.0): "MEO",      # GPS
+            (35800.0, 35770.0): "GEO",      # geostationary
+            (36600.0, 36500.0): "GEO",      # GEO graveyard (was HEO in the old SATCAT rule)
+            (3400.0, 500.0): "LEO",         # mean altitude < 2000 km (was OTHER in the old SATCAT rule)
+            (39800.0, 600.0): "HEO",        # Molniya
+            (35900.0, 250.0): "HEO",        # GTO
+        }
+        for (apogee, perigee), expected in cases.items():
+            self.assertEqual(classify_orbit_regime(apogee, perigee), expected, f"apogee={apogee}, perigee={perigee}")
+        self.assertEqual(classify_orbit_regime(altitude_km=550.0), "LEO")
+        self.assertEqual(classify_orbit_regime(float("nan"), None), "UNKNOWN")
+
+    def test_engine_regime_matches_satcat_cleaning(self):
+        from src.data_ingestion.sample_data_loader import get_sample_satcat_df
+
+        satcat = get_sample_satcat_df().set_index("norad_id")["orbit_regime"]
+        for norad_id, tle in SAMPLE_TLES.items():
+            if norad_id in satcat.index:
+                engine = SGP4Engine(tle["line1"], tle["line2"], name=tle["name"])
+                self.assertEqual(engine.orbit_regime, satcat[norad_id], tle["name"])
+
+
 class TestGeostationaryPass(unittest.TestCase):
     """An object that never sets is reported as one window-clipped pass with a bounded trajectory."""
 

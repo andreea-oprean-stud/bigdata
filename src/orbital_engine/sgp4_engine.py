@@ -11,14 +11,14 @@ import numpy as np
 from sgp4.api import Satrec, jday
 from sgp4 import omm
 
+from src.orbital_engine.orbit_regime import classify_orbit_regime
+
 EARTH_RADIUS_KM = 6378.137
 EARTH_FLATTENING = 1.0 / 298.257223563
 
 J2000_JD = 2451545.0
 J2000_EPOCH = datetime(2000, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
 
-# Orbits faster than 11.25 rev/day (period < 128 min) are LEO and decay quickly under drag
-LEO_MIN_MEAN_MOTION_REV_PER_DAY = 11.25
 # (aging_after_days, stale_after_days) between TLE epoch and prediction instant
 TLE_AGE_THRESHOLDS_DAYS = {
     "LEO": (3.0, 7.0),
@@ -90,9 +90,24 @@ class SGP4Engine:
         return self.satrec.no_kozai * 1440.0 / (2.0 * math.pi)
 
     @property
+    def apogee_km(self) -> float:
+        """Apogee altitude above Earth's surface from the mean elements."""
+        return float(self.satrec.alta * self.satrec.radiusearthkm)
+
+    @property
+    def perigee_km(self) -> float:
+        """Perigee altitude above Earth's surface from the mean elements."""
+        return float(self.satrec.altp * self.satrec.radiusearthkm)
+
+    @property
+    def orbit_regime(self) -> str:
+        """LEO / MEO / GEO / HEO from the shared classifier (same result as SATCAT cleaning and the lake)."""
+        return classify_orbit_regime(apogee_km=self.apogee_km, perigee_km=self.perigee_km)
+
+    @property
     def orbit_class(self) -> str:
         """'LEO' for drag-dominated low orbits, 'NON_LEO' otherwise (drives TLE aging thresholds)."""
-        return "LEO" if self.mean_motion_rev_per_day >= LEO_MIN_MEAN_MOTION_REV_PER_DAY else "NON_LEO"
+        return "LEO" if self.orbit_regime == "LEO" else "NON_LEO"
 
     def get_tle_age_days(self, at_dt: Optional[datetime] = None) -> float:
         """Signed days between TLE epoch and `at_dt` (default: now). Negative = propagating backwards."""
