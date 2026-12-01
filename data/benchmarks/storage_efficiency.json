@@ -1,12 +1,12 @@
 {
   "record_count": 50000,
-  "csv_size_mb": 7.64,
-  "parquet_snappy_size_mb": 4.38,
-  "parquet_gzip_size_mb": 3.03,
-  "snappy_compression_ratio": 1.74,
-  "gzip_compression_ratio": 2.52,
-  "csv_write_time_sec": 0.26,
-  "snappy_write_time_sec": 2.77,
-  "gzip_write_time_sec": 1.31,
-  "storage_savings_pct": 42.6
+  "csv_size_mb": 7.68,
+  "parquet_snappy_size_mb": 5.0,
+  "parquet_gzip_size_mb": 3.68,
+  "snappy_compression_ratio": 1.54,
+  "gzip_compression_ratio": 2.09,
+  "csv_write_time_sec": 2.13,
+  "snappy_write_time_sec": 0.93,
+  "gzip_write_time_sec": 1.24,
+  "storage_savings_pct": 35.0
 }

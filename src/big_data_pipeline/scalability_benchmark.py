@@ -7,6 +7,7 @@ across increasing dataset volumes (up to 1,000,000+ records).
 import os
 import time
 import json
+import uuid
 import shutil
 import logging
 from pathlib import Path
@@ -17,7 +18,11 @@ from pyspark.sql import DataFrame
 from config import BENCHMARK_DIR, DATA_DIR
 from src.big_data_pipeline.spark_manager import SparkSessionManager
 from src.big_data_pipeline.historical_generator import HistoricalOrbitalGenerator
-from src.big_data_pipeline.parquet_lake import ORBITAL_RECORD_SCHEMA
+from src.big_data_pipeline.parquet_lake import (
+    ORBITAL_RECORD_SCHEMA,
+    write_parquet_partitioned,
+    read_parquet_dir,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +43,7 @@ class ScalabilityBenchmark:
         2. Parquet (Snappy compressed, partitioned)
         3. Parquet (Gzip compressed, partitioned)
         """
-        temp_dir = DATA_DIR / "temp_benchmark_storage"
-        if temp_dir.exists():
-            shutil.rmtree(temp_dir)
+        temp_dir = DATA_DIR / f"temp_benchmark_storage_{uuid.uuid4().hex[:8]}"
         temp_dir.mkdir(parents=True, exist_ok=True)
 
         logger.info(f"Generating {record_count} records for storage efficiency test...")
@@ -58,11 +61,12 @@ class ScalabilityBenchmark:
         # 2. Parquet Snappy (default)
         parquet_snappy_path = temp_dir / "parquet_snappy"
         t0 = time.time()
-        (
-            df.write.mode("overwrite")
-            .option("compression", "snappy")
-            .partitionBy("orbit_regime", "object_type")
-            .parquet(str(parquet_snappy_path))
+        write_parquet_partitioned(
+            df,
+            parquet_snappy_path,
+            mode="overwrite",
+            partition_cols=["orbit_regime", "object_type"],
+            compression="snappy",
         )
         snappy_write_time = time.time() - t0
         snappy_size_bytes = sum(f.stat().st_size for f in parquet_snappy_path.rglob("*.parquet"))
@@ -70,11 +74,12 @@ class ScalabilityBenchmark:
         # 3. Parquet Gzip
         parquet_gzip_path = temp_dir / "parquet_gzip"
         t0 = time.time()
-        (
-            df.write.mode("overwrite")
-            .option("compression", "gzip")
-            .partitionBy("orbit_regime", "object_type")
-            .parquet(str(parquet_gzip_path))
+        write_parquet_partitioned(
+            df,
+            parquet_gzip_path,
+            mode="overwrite",
+            partition_cols=["orbit_regime", "object_type"],
+            compression="gzip",
         )
         gzip_write_time = time.time() - t0
         gzip_size_bytes = sum(f.stat().st_size for f in parquet_gzip_path.rglob("*.parquet"))
@@ -116,13 +121,14 @@ class ScalabilityBenchmark:
         if scale_points is None:
             scale_points = [20000, 50000, 100000, 250000]
 
-        temp_lake = DATA_DIR / "temp_benchmark_lake"
+        temp_lake_root = DATA_DIR / f"temp_benchmark_lake_{uuid.uuid4().hex[:8]}"
         records_history = []
 
         for count in scale_points:
             logger.info(f"Running scaling benchmark for N={count:,}...")
+            temp_lake = temp_lake_root / f"scale_{count}"
             if temp_lake.exists():
-                shutil.rmtree(temp_lake)
+                shutil.rmtree(temp_lake, ignore_errors=True)
 
             # Measure Data Generation Time
             t_gen_start = time.time()
@@ -133,11 +139,17 @@ class ScalabilityBenchmark:
             t_spark_start = time.time()
             pdf = pd.DataFrame(data_chunks)
             df = self.spark.createDataFrame(pdf, schema=ORBITAL_RECORD_SCHEMA)
-            df.write.mode("overwrite").partitionBy("orbit_regime").parquet(str(temp_lake))
+            write_parquet_partitioned(
+                df,
+                temp_lake,
+                mode="overwrite",
+                partition_cols=["orbit_regime"],
+                compression="snappy",
+            )
             ingest_sec = time.time() - t_spark_start
 
             # Measure Spark SQL Query Latency (Aggregation over partitions)
-            bench_df = self.spark.read.parquet(str(temp_lake))
+            bench_df = read_parquet_dir(self.spark, temp_lake, schema=ORBITAL_RECORD_SCHEMA)
             bench_df.createOrReplaceTempView("bench_orbital")
 
             t_query1_start = time.time()
@@ -174,7 +186,7 @@ class ScalabilityBenchmark:
             })
 
         # Clean up
-        shutil.rmtree(temp_lake, ignore_errors=True)
+        shutil.rmtree(temp_lake_root, ignore_errors=True)
 
         result_df = pd.DataFrame(records_history)
         result_df.to_json(self.output_dir / "scaling_benchmark.json", orient="records", indent=2)
