@@ -23,6 +23,8 @@ class SolarCalculator:
         """
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
         
         # Day of year
         day_of_year = dt.timetuple().tm_yday

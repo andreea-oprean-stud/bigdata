@@ -31,16 +31,20 @@ class SGP4Engine:
         """Converts UTC datetime to Julian Day and fraction."""
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
         return jday(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second + dt.microsecond * 1e-6)
 
     @staticmethod
     def _gmst_radians(jd_ut1: float) -> float:
         """Computes Greenwich Mean Sidereal Time in radians for given Julian Day."""
         t_ut1 = (jd_ut1 - 2451545.0) / 36525.0
-        # IAU 1982 GMST polynomial
+        # IAU 1982 GMST polynomial evaluated at the actual instant (Vallado eq. 3-47).
+        # The (876600h * 3600) * T term carries Earth's daily rotation; 67310.54841 = 24110.54841 + 12h
+        # because J2000.0 is at noon.
         gmst_sec = (
-            24110.54841
-            + 8640184.812866 * t_ut1
+            67310.54841
+            + (876600.0 * 3600.0 + 8640184.812866) * t_ut1
             + 0.093104 * (t_ut1 ** 2)
             - 0.0000062 * (t_ut1 ** 3)
         )
@@ -119,9 +123,43 @@ class SGP4Engine:
         Computes Azimuth (0-360 deg), Elevation (-90 to +90 deg), and Slant Range (km)
         as seen from observer location at UTC datetime.
         """
+        topo = self._compute_topocentric(dt, obs_lat, obs_lon, obs_alt_m)
+        if topo is None:
+            return {"azimuth_deg": 0.0, "elevation_deg": -90.0, "range_km": 0.0}
+
+        az_deg, el_deg, slant_range, pos_info = topo
+        return {
+            "azimuth_deg": round(az_deg, 2),
+            "elevation_deg": round(el_deg, 2),
+            "range_km": round(slant_range, 2),
+            "sat_lat": pos_info["latitude"],
+            "sat_lon": pos_info["longitude"],
+            "sat_alt_km": pos_info["altitude_km"],
+            "sat_vel_km_s": pos_info["velocity_km_s"],
+        }
+
+    def get_elevation_deg(
+        self,
+        dt: datetime,
+        obs_lat: float,
+        obs_lon: float,
+        obs_alt_m: float = 0.0,
+    ) -> float:
+        """Unrounded topocentric elevation (deg), used for root-finding of AOS/TCA/LOS."""
+        topo = self._compute_topocentric(dt, obs_lat, obs_lon, obs_alt_m)
+        return -90.0 if topo is None else topo[1]
+
+    def _compute_topocentric(
+        self,
+        dt: datetime,
+        obs_lat: float,
+        obs_lon: float,
+        obs_alt_m: float,
+    ) -> Optional[Tuple[float, float, float, Dict[str, Any]]]:
+        """Returns unrounded (azimuth_deg, elevation_deg, range_km, geodetic_info) or None on SGP4 error."""
         pos_info = self.get_geodetic_position(dt)
         if "error" in pos_info:
-            return {"azimuth_deg": 0.0, "elevation_deg": -90.0, "range_km": 0.0}
+            return None
 
         x_sat, y_sat, z_sat = pos_info["r_ecef"]
 
@@ -159,15 +197,7 @@ class SGP4Engine:
         el_rad = math.asin(max(-1.0, min(1.0, u / max(1e-6, slant_range))))
         el_deg = math.degrees(el_rad)
 
-        return {
-            "azimuth_deg": round(az_deg, 2),
-            "elevation_deg": round(el_deg, 2),
-            "range_km": round(slant_range, 2),
-            "sat_lat": pos_info["latitude"],
-            "sat_lon": pos_info["longitude"],
-            "sat_alt_km": pos_info["altitude_km"],
-            "sat_vel_km_s": pos_info["velocity_km_s"],
-        }
+        return az_deg, el_deg, slant_range, pos_info
 
     def compute_ground_track(
         self,
