@@ -169,6 +169,9 @@ class _ScriptedEngine:
     def get_elevation_deg(self, dt, *args):
         return self._el(dt)
 
+    def assess_tle_freshness(self, at_dt=None):
+        return {"tle_epoch_utc": "2026-06-01 00:00:00", "tle_age_days": 0.0, "tle_status": "FRESH"}
+
     def get_topocentric_coordinates(self, dt, *args):
         minutes = (dt - self.T0).total_seconds() / 60.0
         if dt.second and int(minutes) in self.failing_minutes:
@@ -200,6 +203,85 @@ class TestPassSegmentation(unittest.TestCase):
         )
         self.assertEqual(len(passes), 1)
         self.assertTrue(all("time_utc" in p for p in passes[0]["trajectory"]))
+
+
+class TestSolarEphemeris(unittest.TestCase):
+    """Sub-solar point must track the true Sun (equinoxes/solstices), not a day-of-year cosine."""
+
+    # (UTC instant of 2024 equinox/solstice, true solar declination)
+    EVENTS = [
+        (datetime(2024, 3, 20, 3, 6, tzinfo=timezone.utc), 0.0),
+        (datetime(2024, 6, 20, 20, 51, tzinfo=timezone.utc), 23.436),
+        (datetime(2024, 9, 22, 12, 44, tzinfo=timezone.utc), 0.0),
+        (datetime(2024, 12, 21, 9, 20, tzinfo=timezone.utc), -23.436),
+    ]
+
+    def test_declination_at_equinoxes_and_solstices(self):
+        for dt, expected_dec in self.EVENTS:
+            dec, _ = SolarCalculator.get_solar_subpoint(dt)
+            self.assertAlmostEqual(dec, expected_dec, delta=0.05, msg=f"declination at {dt}")
+
+    def test_subsolar_longitude_at_march_equinox(self):
+        """At the March equinox the Sun's RA is 0h, so the sub-solar longitude equals -GMST."""
+        from skyfield.api import load
+
+        dt = self.EVENTS[0][0]
+        gmst_deg = load.timescale().from_datetime(dt).gmst * 15.0
+        expected_lon = (-gmst_deg + 180.0) % 360.0 - 180.0
+        _, lon = SolarCalculator.get_solar_subpoint(dt)
+        self.assertLess(abs((lon - expected_lon + 180.0) % 360.0 - 180.0), 0.1)
+
+
+class TestTleFreshness(unittest.TestCase):
+    """TLE age detection with orbit-dependent thresholds."""
+
+    def setUp(self):
+        iss = SAMPLE_TLES[25544]
+        geo = SAMPLE_TLES[41866]
+        self.leo = SGP4Engine(iss["line1"], iss["line2"], name="ISS")
+        self.geo = SGP4Engine(geo["line1"], geo["line2"], name="GOES 16")
+
+    def test_epoch_matches_tle_epoch_field(self):
+        # ISS line 1 epoch field: 24089.51680556 -> 2024 day 89.51680556
+        expected = datetime(2024, 1, 1, tzinfo=timezone.utc) + timedelta(days=88.51680556)
+        self.assertLess(abs((self.leo.tle_epoch - expected).total_seconds()), 0.01)
+
+    def test_leo_and_geo_thresholds(self):
+        epoch = self.leo.tle_epoch
+        self.assertEqual(self.leo.orbit_class, "LEO")
+        self.assertEqual(self.geo.orbit_class, "NON_LEO")
+        self.assertEqual(self.leo.assess_tle_freshness(epoch + timedelta(days=1))["tle_status"], "FRESH")
+        self.assertEqual(self.leo.assess_tle_freshness(epoch + timedelta(days=5))["tle_status"], "AGING")
+        self.assertEqual(self.leo.assess_tle_freshness(epoch - timedelta(days=10))["tle_status"], "STALE")
+        self.assertIsNotNone(self.leo.assess_tle_freshness(epoch + timedelta(days=10))["tle_warning"])
+        self.assertEqual(self.geo.assess_tle_freshness(self.geo.tle_epoch + timedelta(days=10))["tle_status"], "FRESH")
+
+    def test_pass_records_carry_tle_age(self):
+        passes = PassPredictor(self.leo).predict_passes(
+            44.4268, 26.1025, 75.0, start_dt=self.leo.tle_epoch + timedelta(days=5), duration_days=1.0
+        )
+        self.assertGreater(len(passes), 0)
+        for p in passes:
+            self.assertEqual(p["tle_status"], "AGING")
+            self.assertGreater(p["tle_age_days"], 5.0)
+
+
+class TestGeostationaryPass(unittest.TestCase):
+    """An object that never sets is reported as one window-clipped pass with a bounded trajectory."""
+
+    def test_never_setting_object(self):
+        geo = SAMPLE_TLES[41866]
+        engine = SGP4Engine(geo["line1"], geo["line2"], name="GOES 16")
+        # The bundled GOES 16 element set places the satellite near 94 deg E
+        passes = PassPredictor(engine).predict_passes(
+            30.0, 94.0, 0.0, start_dt=engine.tle_epoch, duration_days=3.0, min_elevation_deg=10.0
+        )
+        self.assertEqual(len(passes), 1)
+        p = passes[0]
+        self.assertTrue(p["always_above_horizon"])
+        self.assertTrue(p["aos_truncated"] and p["los_truncated"])
+        self.assertLessEqual(len(p["trajectory"]), 400)
+        self.assertGreaterEqual(p["duration_minutes"], 3 * 24 * 60 - 1)
 
 
 if __name__ == "__main__":

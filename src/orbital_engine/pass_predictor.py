@@ -11,8 +11,12 @@ from typing import Dict, List, Any, Optional, Tuple
 
 from scipy.optimize import brentq, minimize_scalar
 
-from src.orbital_engine.sgp4_engine import SGP4Engine
+from src.orbital_engine.sgp4_engine import SGP4Engine, to_utc
 from src.orbital_engine.solar_calculator import SolarCalculator
+
+TRAJECTORY_STEP_SEC = 15
+# Caps sky-chart samples for very long passes (e.g. GEO objects that never set)
+MAX_TRAJECTORY_SAMPLES = 360
 
 
 def azimuth_to_compass(az_deg: float) -> str:
@@ -46,10 +50,8 @@ class PassPredictor:
         """
         if start_dt is None:
             start_dt = datetime.now(timezone.utc)
-        elif start_dt.tzinfo is None:
-            start_dt = start_dt.replace(tzinfo=timezone.utc)
         else:
-            start_dt = start_dt.astimezone(timezone.utc)
+            start_dt = to_utc(start_dt)
 
         total_seconds = int(duration_days * 86400)
         passes: List[Dict[str, Any]] = []
@@ -215,13 +217,14 @@ class PassPredictor:
 
         duration_sec = int(round((los_dt - aos_dt).total_seconds()))
 
-        # Generate smooth trajectory every 15s for sky charts (always including the LOS endpoint)
+        # Trajectory for sky charts every 15s (coarser for very long passes), always including the LOS endpoint
+        sample_step_sec = max(TRAJECTORY_STEP_SEC, math.ceil(duration_sec / MAX_TRAJECTORY_SAMPLES))
         trajectory_samples = []
         sample_times = []
         cur_t = aos_dt
         while cur_t < los_dt:
             sample_times.append(cur_t)
-            cur_t += timedelta(seconds=15)
+            cur_t += timedelta(seconds=sample_step_sec)
         sample_times.append(los_dt)
         for cur_t in sample_times:
             tp = self.engine.get_topocentric_coordinates(cur_t, obs_lat, obs_lon, obs_alt_m)
@@ -242,6 +245,7 @@ class PassPredictor:
 
         # Check if pass has any visually visible segment
         is_visual_pass = any(p["is_visually_visible"] for p in points)
+        freshness = self.engine.assess_tle_freshness(fine_tca_dt)
 
         return {
             "pass_id": pass_id,
@@ -262,5 +266,12 @@ class PassPredictor:
             "visibility_type": "Visual Pass (Visible to Naked Eye/Binoculars)" if is_visual_pass else "Radio / Daylight Pass",
             "twilight_condition": tca_vis.get("twilight_category", "Daylight"),
             "solar_elevation_at_max": tca_vis.get("solar_elevation_deg", 0.0),
+            # AOS/LOS are clipped to the prediction window when the object was already up / still up
+            "aos_truncated": not refine_aos,
+            "los_truncated": not refine_los,
+            "always_above_horizon": not refine_aos and not refine_los,
+            "tle_epoch_utc": freshness["tle_epoch_utc"],
+            "tle_age_days": freshness["tle_age_days"],
+            "tle_status": freshness["tle_status"],
             "trajectory": trajectory_samples,
         }

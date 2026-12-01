@@ -2,15 +2,24 @@
 Unit Tests for Validation Engine.
 """
 
+import shutil
+import tempfile
 import unittest
-from src.validation.comparator import OrbitalValidator
+from pathlib import Path
+
+from src.orbital_engine.lakehouse_store import TLESilverStore
+from src.validation.comparator import OrbitalValidator, wrapped_angle_diff_deg
 
 
 class TestValidation(unittest.TestCase):
     """Tests position validation and error residual evaluation."""
 
     def setUp(self):
-        self.validator = OrbitalValidator()
+        self.tmp = Path(tempfile.mkdtemp())
+        self.validator = OrbitalValidator(tle_store=TLESilverStore(self.tmp / "silver"))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_satellite_position_validation(self):
         """Tests orbital position comparator output."""
@@ -26,6 +35,14 @@ class TestValidation(unittest.TestCase):
         self.assertIn("comparison_df", res)
         self.assertTrue(res["metrics"]["validation_passed"])
         self.assertLess(res["metrics"]["mae_latitude_deg"], 0.1)
+        self.assertGreaterEqual(res["metrics"]["rmse_latitude_deg"], res["metrics"]["mae_latitude_deg"])
+        # The TLE used for validation was landed in (and read from) the silver zone
+        self.assertIsNotNone(self.validator.tle_store.get_tle(25544))
+
+    def test_longitude_residual_wraps_across_antimeridian(self):
+        self.assertAlmostEqual(wrapped_angle_diff_deg(179.9, -179.9), 0.2, places=6)
+        self.assertAlmostEqual(wrapped_angle_diff_deg(359.5, 0.5), 1.0, places=6)
+        self.assertAlmostEqual(wrapped_angle_diff_deg(10.0, 30.0), 20.0, places=6)
 
 
 if __name__ == "__main__":

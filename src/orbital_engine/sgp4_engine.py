@@ -14,6 +14,45 @@ from sgp4 import omm
 EARTH_RADIUS_KM = 6378.137
 EARTH_FLATTENING = 1.0 / 298.257223563
 
+J2000_JD = 2451545.0
+J2000_EPOCH = datetime(2000, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+# Orbits faster than 11.25 rev/day (period < 128 min) are LEO and decay quickly under drag
+LEO_MIN_MEAN_MOTION_REV_PER_DAY = 11.25
+# (aging_after_days, stale_after_days) between TLE epoch and prediction instant
+TLE_AGE_THRESHOLDS_DAYS = {
+    "LEO": (3.0, 7.0),
+    "NON_LEO": (14.0, 30.0),
+}
+
+
+def to_utc(dt: datetime) -> datetime:
+    """Returns a UTC-aware datetime (naive inputs are assumed UTC, aware inputs are converted)."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def datetime_to_jday(dt: datetime) -> Tuple[float, float]:
+    """Converts a datetime to (Julian Day, day fraction) in UTC."""
+    dt = to_utc(dt)
+    return jday(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second + dt.microsecond * 1e-6)
+
+
+def gmst_radians(jd_ut1: float) -> float:
+    """Computes Greenwich Mean Sidereal Time in radians for given Julian Day."""
+    t_ut1 = (jd_ut1 - J2000_JD) / 36525.0
+    # IAU 1982 GMST polynomial evaluated at the actual instant (Vallado eq. 3-47).
+    # The (876600h * 3600) * T term carries Earth's daily rotation; 67310.54841 = 24110.54841 + 12h
+    # because J2000.0 is at noon.
+    gmst_sec = (
+        67310.54841
+        + (876600.0 * 3600.0 + 8640184.812866) * t_ut1
+        + 0.093104 * (t_ut1 ** 2)
+        - 0.0000062 * (t_ut1 ** 3)
+    )
+    return math.radians((gmst_sec % 86400.0) / 240.0)
+
 
 class SGP4Engine:
     """Core SGP4 propagation wrapper."""
@@ -29,27 +68,67 @@ class SGP4Engine:
     @staticmethod
     def _datetime_to_jday(dt: datetime) -> Tuple[float, float]:
         """Converts UTC datetime to Julian Day and fraction."""
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        else:
-            dt = dt.astimezone(timezone.utc)
-        return jday(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second + dt.microsecond * 1e-6)
+        return datetime_to_jday(dt)
 
     @staticmethod
     def _gmst_radians(jd_ut1: float) -> float:
         """Computes Greenwich Mean Sidereal Time in radians for given Julian Day."""
-        t_ut1 = (jd_ut1 - 2451545.0) / 36525.0
-        # IAU 1982 GMST polynomial evaluated at the actual instant (Vallado eq. 3-47).
-        # The (876600h * 3600) * T term carries Earth's daily rotation; 67310.54841 = 24110.54841 + 12h
-        # because J2000.0 is at noon.
-        gmst_sec = (
-            67310.54841
-            + (876600.0 * 3600.0 + 8640184.812866) * t_ut1
-            + 0.093104 * (t_ut1 ** 2)
-            - 0.0000062 * (t_ut1 ** 3)
-        )
-        gmst_rad = math.radians((gmst_sec % 86400.0) / 240.0)
-        return gmst_rad
+        return gmst_radians(jd_ut1)
+
+    @property
+    def norad_id(self) -> int:
+        return int(self.satrec.satnum)
+
+    @property
+    def tle_epoch(self) -> datetime:
+        """UTC epoch of the element set."""
+        jd = (self.satrec.jdsatepoch - J2000_JD) + self.satrec.jdsatepochF
+        return J2000_EPOCH + timedelta(days=jd)
+
+    @property
+    def mean_motion_rev_per_day(self) -> float:
+        return self.satrec.no_kozai * 1440.0 / (2.0 * math.pi)
+
+    @property
+    def orbit_class(self) -> str:
+        """'LEO' for drag-dominated low orbits, 'NON_LEO' otherwise (drives TLE aging thresholds)."""
+        return "LEO" if self.mean_motion_rev_per_day >= LEO_MIN_MEAN_MOTION_REV_PER_DAY else "NON_LEO"
+
+    def get_tle_age_days(self, at_dt: Optional[datetime] = None) -> float:
+        """Signed days between TLE epoch and `at_dt` (default: now). Negative = propagating backwards."""
+        at_dt = to_utc(at_dt) if at_dt is not None else datetime.now(timezone.utc)
+        return (at_dt - self.tle_epoch).total_seconds() / 86400.0
+
+    def assess_tle_freshness(self, at_dt: Optional[datetime] = None) -> Dict[str, Any]:
+        """
+        Classifies how far `at_dt` is from the TLE epoch:
+        FRESH (reliable), AGING (degraded, km-level errors for LEO), STALE (predictions unreliable).
+        """
+        age_days = self.get_tle_age_days(at_dt)
+        aging_after, stale_after = TLE_AGE_THRESHOLDS_DAYS[self.orbit_class]
+        distance = abs(age_days)
+        if distance >= stale_after:
+            status = "STALE"
+        elif distance >= aging_after:
+            status = "AGING"
+        else:
+            status = "FRESH"
+
+        warning = None
+        if status != "FRESH":
+            warning = (
+                f"TLE for {self.name} is {distance:.1f} days from its epoch "
+                f"({self.tle_epoch:%Y-%m-%d %H:%M} UTC); {self.orbit_class} predictions are "
+                f"{'unreliable' if status == 'STALE' else 'degraded'} beyond {aging_after:.0f} days. Refresh the TLE."
+            )
+
+        return {
+            "tle_epoch_utc": self.tle_epoch.strftime("%Y-%m-%d %H:%M:%S"),
+            "tle_age_days": round(age_days, 2),
+            "tle_status": status,
+            "orbit_class": self.orbit_class,
+            "tle_warning": warning,
+        }
 
     def propagate_teme(self, dt: datetime) -> Tuple[np.ndarray, np.ndarray]:
         """
