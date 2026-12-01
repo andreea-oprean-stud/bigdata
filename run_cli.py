@@ -21,7 +21,12 @@ def main():
     parser.add_argument("--observer", type=str, default="Bucharest, Romania", help="Observer city preset")
     parser.add_argument("--days", type=int, default=3, help="Prediction window in days")
     parser.add_argument("--min-elevation", type=float, default=10.0, help="Minimum elevation threshold in degrees")
-    parser.add_argument("--generate", type=int, metavar="N", help="Generate N orbital records into Spark Parquet Lake")
+    parser.add_argument("--generate", type=int, metavar="N", help="Generate N synthetic orbital records into Spark Parquet Lake")
+    parser.add_argument("--ingest-real", action="store_true", help="Ingest real CelesTrak TLE + SATCAT trajectories via SGP4 into Parquet Lake")
+    parser.add_argument("--group", type=str, default="active", help="CelesTrak group for --ingest-real (default: active)")
+    parser.add_argument("--max-sats", type=int, default=200, help="Max satellites for --ingest-real (default: 200)")
+    parser.add_argument("--hours", type=int, default=24, help="Propagation window in hours for --ingest-real (default: 24)")
+    parser.add_argument("--step-min", type=int, default=15, help="Propagation step in minutes for --ingest-real (default: 15)")
     parser.add_argument("--benchmark", action="store_true", help="Run scalability and storage compression benchmarks")
     parser.add_argument("--stats", action="store_true", help="Print Parquet Lake statistics")
 
@@ -42,6 +47,11 @@ def main():
         engine = SGP4Engine(tle["line1"], tle["line2"], name=tle.get("name", "SAT"))
         predictor = PassPredictor(engine)
 
+        freshness = engine.assess_tle_freshness()
+        print(f"TLE epoch: {freshness['tle_epoch_utc']} UTC (age {freshness['tle_age_days']} days, {freshness['tle_status']})")
+        if freshness["tle_warning"]:
+            print(f"⚠️  {freshness['tle_warning']}")
+
         passes = predictor.predict_passes(
             obs["lat"], obs["lon"], obs["alt"], duration_days=args.days, min_elevation_deg=args.min_elevation
         )
@@ -56,6 +66,18 @@ def main():
         generator = HistoricalOrbitalGenerator()
         summary = generator.generate_and_save_dataset(total_records=args.generate)
         print(f"✅ Generation complete in {summary['total_time_sec']}s (Throughput: {summary['throughput_records_per_sec']:,} records/sec)")
+        print(f"📁 Parquet Lake Size: {summary['lake_size_mb']} MB across {summary['parquet_files']} files.\n")
+
+    elif args.ingest_real:
+        print(f"\n🛰️ Ingesting real CelesTrak '{args.group}' TLEs + SATCAT via SGP4 ({args.max_sats} sats, {args.hours}h @ {args.step_min}m)...")
+        generator = HistoricalOrbitalGenerator()
+        summary = generator.ingest_real_constellation_history(
+            group_key=args.group,
+            max_satellites=args.max_sats,
+            hours_back=args.hours,
+            step_minutes=args.step_min,
+        )
+        print(f"✅ Ingested {summary['generated_records']:,} real records ({summary['satellites_processed']} satellites) in {summary['total_time_sec']}s")
         print(f"📁 Parquet Lake Size: {summary['lake_size_mb']} MB across {summary['parquet_files']} files.\n")
 
     elif args.benchmark:

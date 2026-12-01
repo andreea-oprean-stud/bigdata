@@ -116,6 +116,20 @@ def get_clients():
 celestrak_client, n2yo_client, spark_analytics, lake_mgr, benchmark_runner, validator, generator = get_clients()
 
 
+# [Member 4 - Dashboard & Integration] Cache Tab 4 Spark SQL aggregations keyed on lake state
+# so switching tabs or interacting with other widgets does not re-execute all 4 Spark queries
+# and cause the UI to fade/reload on every Streamlit rerun.
+@st.cache_data(ttl=300)
+def load_tab4_analytics(total_records: int, file_count: int, total_size_mb: float):
+    spark_analytics.refresh_view()
+    return {
+        "dist": spark_analytics.get_regime_and_type_distribution(),
+        "debris": spark_analytics.get_debris_altitude_density(bin_size_km=50),
+        "fleet": spark_analytics.get_fleet_by_owner(),
+        "vel": spark_analytics.get_velocity_vs_altitude_profile(sample_size=2000),
+    }
+
+
 # ---------------- SIDEBAR: OBSERVER & SATELLITE SELECTION ---------------- #
 st.sidebar.title("🛰️ Mission Control")
 
@@ -175,6 +189,7 @@ if not tle_data:
 
 sat_engine = SGP4Engine(tle_data["line1"], tle_data["line2"], name=tle_data.get("name", f"SAT-{current_norad_id}"))
 sat_name = tle_data.get("name", f"SAT-{current_norad_id}")
+tle_freshness = sat_engine.assess_tle_freshness()
 
 
 # ---------------- MAIN HEADER ---------------- #
@@ -251,7 +266,9 @@ with tabs[0]:
             obs_lon=obs_lon,
             obs_name=obs_name,
         )
-        st_folium(folium_map, height=450, width="100%")
+        # [Member 4 - Dashboard & Integration] returned_objects=[] prevents streamlit-folium from
+        # emitting map-bounds events on mount/zoom that trigger an extra full-page Streamlit rerun.
+        st_folium(folium_map, height=450, width="100%", returned_objects=[])
 
     # Orbit summary parameters
     st.markdown("#### 📋 Two-Line Element (TLE) Details")
@@ -260,10 +277,14 @@ with tabs[0]:
         st.code(f"{tle_data['line1']}\n{tle_data['line2']}", language="text")
     with tle_col2:
         st.info(
+            f"**TLE Epoch:** {tle_freshness['tle_epoch_utc']} UTC ({tle_freshness['tle_age_days']} days old, "
+            f"**{tle_freshness['tle_status']}**)\n\n"
             f"**Footprint Radius:** {current_pos['footprint_radius_km']:.0f} km\n\n"
             f"**Sunlit Status:** {'☀️ Sunlit' if sol_vis['satellite_sunlit'] else '🌑 Eclipse / Shadow'}\n\n"
             f"**Observer Sky:** {sol_vis['twilight_category']} (Solar El: {sol_vis['solar_elevation_deg']:.1f}°)"
         )
+    if tle_freshness["tle_warning"]:
+        st.warning(tle_freshness["tle_warning"])
 
 
 # =========================================================================
@@ -298,6 +319,10 @@ with tabs[1]:
         st.warning(f"No passes above {min_el_threshold}° elevation found for {sat_name} in the next {lookahead_days} days.")
     else:
         st.success(f"Found **{len(pass_list)}** upcoming passes for **{sat_name}** over **{obs_name}**!")
+        if any(p["always_above_horizon"] for p in pass_list):
+            st.info(f"{sat_name} stays above the horizon for the whole prediction window (geostationary-like orbit).")
+        if any(p["tle_status"] != "FRESH" for p in pass_list):
+            st.warning("Some passes are predicted far from the TLE epoch; see the 'TLE' column for reliability.")
 
         # Summary Table
         table_rows = []
@@ -311,6 +336,7 @@ with tabs[1]:
                 "Duration": f"{p['duration_minutes']} min",
                 "Trajectory (Rise → Set)": f"{p['start_compass']} ({p['start_azimuth_deg']}°) → {p['end_compass']} ({p['end_azimuth_deg']}°)",
                 "Type": "✨ Visual (Visible)" if p["is_visual"] else "📻 Radio / Day",
+                "TLE": f"{p['tle_status']} ({p['tle_age_days']} d)",
             })
         st.dataframe(pd.DataFrame(table_rows), use_container_width=True)
 
@@ -437,34 +463,66 @@ with tabs[3]:
 
     st.markdown("---")
 
-    # Mass Generator Action
-    with st.expander("🛠️ Generate Large-Scale Orbital Records into Data Lake (PySpark)", expanded=(lake_info["total_records"] == 0)):
-        st.write("Generate synthetic and propagated orbital observations across constellations and debris fields:")
-        gen_col1, gen_col2 = st.columns([2, 1])
-        with gen_col1:
-            records_to_generate = st.select_slider(
-                "Select Volume to Generate",
-                options=[10000, 50000, 100000, 250000, 500000, 1000000],
-                value=50000,
-            )
-        with gen_col2:
-            st.write("")
-            st.write("")
-            if st.button("🚀 Run PySpark Generator", type="primary", use_container_width=True):
-                with st.spinner(f"Generating {records_to_generate:,} records and writing partitioned Parquet..."):
-                    gen_result = generator.generate_and_save_dataset(total_records=records_to_generate)
-                    st.success(f"Generated {gen_result['generated_records']:,} records in {gen_result['total_time_sec']}s (Throughput: {gen_result['throughput_records_per_sec']:,} rec/s)!")
-                    st.rerun()
+    # Mass Generator / Real Ingestion Action
+    with st.expander("🛠️ Populate Orbital Data Lake (Real CelesTrak+SGP4 or Synthetic Scale)", expanded=(lake_info["total_records"] == 0)):
+        ingest_mode = st.radio(
+            "Data Source Mode",
+            ["Real CelesTrak TLE + SATCAT (SGP4 Propagated)", "Synthetic Scale Generator (Stress Test)"],
+            horizontal=True,
+        )
+        if ingest_mode.startswith("Real"):
+            rc1, rc2, rc3, rc4 = st.columns([1.2, 1, 1, 1.2])
+            with rc1:
+                real_group = st.selectbox("CelesTrak Group", ["active", "stations", "starlink", "weather", "visual"], index=0)
+            with rc2:
+                max_sats = st.number_input("Max Satellites", min_value=10, max_value=2000, value=150, step=50)
+            with rc3:
+                hours_back = st.number_input("History (Hours)", min_value=1, max_value=168, value=24, step=6)
+            with rc4:
+                st.write("")
+                if st.button("🛰️ Ingest Real Orbital History", type="primary", use_container_width=True):
+                    with st.spinner(f"Propagating up to {max_sats} real '{real_group}' satellites via SGP4..."):
+                        gen_result = generator.ingest_real_constellation_history(
+                            group_key=real_group,
+                            max_satellites=int(max_sats),
+                            hours_back=int(hours_back),
+                        )
+                        st.success(
+                            f"Ingested {gen_result['generated_records']:,} real records across "
+                            f"{gen_result['satellites_processed']} satellites in {gen_result['total_time_sec']}s!"
+                        )
+                        st.rerun()
+        else:
+            st.write("Generate synthetic orbital observations across constellations and debris fields:")
+            gen_col1, gen_col2 = st.columns([2, 1])
+            with gen_col1:
+                records_to_generate = st.select_slider(
+                    "Select Volume to Generate",
+                    options=[10000, 50000, 100000, 250000, 500000, 1000000],
+                    value=50000,
+                )
+            with gen_col2:
+                st.write("")
+                st.write("")
+                if st.button("🚀 Run PySpark Generator", type="primary", use_container_width=True):
+                    with st.spinner(f"Generating {records_to_generate:,} records and writing partitioned Parquet..."):
+                        gen_result = generator.generate_and_save_dataset(total_records=records_to_generate)
+                        st.success(f"Generated {gen_result['generated_records']:,} records in {gen_result['total_time_sec']}s (Throughput: {gen_result['throughput_records_per_sec']:,} rec/s)!")
+                        st.rerun()
 
     if lake_info["total_records"] > 0:
-        spark_analytics.refresh_view()
+        tab4_data = load_tab4_analytics(
+            lake_info["total_records"],
+            lake_info["file_count"],
+            lake_info["total_size_mb"],
+        )
 
         # Analytics Visualizations Row 1
         an_col1, an_col2 = st.columns(2)
 
         with an_col1:
             st.markdown("#### 🛰️ Population Distribution by Regime & Object Type")
-            dist_df = spark_analytics.get_regime_and_type_distribution()
+            dist_df = tab4_data["dist"]
             if not dist_df.empty:
                 fig_dist = px.bar(
                     dist_df,
@@ -476,11 +534,11 @@ with tabs[3]:
                     color_discrete_sequence=["#00f3ff", "#ff0055", "#ffaa00"],
                 )
                 fig_dist.update_layout(paper_bgcolor="#0e1117", plot_bgcolor="#131722", font=dict(color="white"))
-                st.plotly_chart(fig_dist, use_container_width=True)
+                st.plotly_chart(fig_dist, width="stretch")
 
         with an_col2:
             st.markdown("#### 💥 Space Debris Density by Altitude (50km Shells)")
-            debris_df = spark_analytics.get_debris_altitude_density(bin_size_km=50)
+            debris_df = tab4_data["debris"]
             if not debris_df.empty:
                 fig_debris = px.area(
                     debris_df,
@@ -490,14 +548,14 @@ with tabs[3]:
                     color_discrete_sequence=["#ff0055", "#00f3ff"],
                 )
                 fig_debris.update_layout(paper_bgcolor="#0e1117", plot_bgcolor="#131722", font=dict(color="white"))
-                st.plotly_chart(fig_debris, use_container_width=True)
+                st.plotly_chart(fig_debris, width="stretch")
 
         # Analytics Visualizations Row 2
         an_col3, an_col4 = st.columns(2)
 
         with an_col3:
             st.markdown("#### 🌍 Fleet Breakdown by Nation / Operator")
-            fleet_df = spark_analytics.get_fleet_by_owner()
+            fleet_df = tab4_data["fleet"]
             if not fleet_df.empty:
                 fig_fleet = px.pie(
                     fleet_df.head(7),
@@ -507,11 +565,11 @@ with tabs[3]:
                     hole=0.4,
                 )
                 fig_fleet.update_layout(paper_bgcolor="#0e1117", font=dict(color="white"))
-                st.plotly_chart(fig_fleet, use_container_width=True)
+                st.plotly_chart(fig_fleet, width="stretch")
 
         with an_col4:
             st.markdown("#### 🔬 Keplerian Velocity vs Altitude Profile")
-            sample_vel_df = spark_analytics.get_velocity_vs_altitude_profile(sample_size=2000)
+            sample_vel_df = tab4_data["vel"]
             if not sample_vel_df.empty:
                 fig_vel = px.scatter(
                     sample_vel_df,
@@ -522,7 +580,7 @@ with tabs[3]:
                     opacity=0.6,
                 )
                 fig_vel.update_layout(paper_bgcolor="#0e1117", plot_bgcolor="#131722", font=dict(color="white"))
-                st.plotly_chart(fig_vel, use_container_width=True)
+                st.plotly_chart(fig_vel, width="stretch")
 
         # Interactive Spark SQL Console
         st.markdown("---")
@@ -651,6 +709,12 @@ with tabs[5]:
         vm2.metric("MAE Longitude Residual", f"{m['mae_longitude_deg']}°")
         vm3.metric("MAE Altitude Residual", f"{m['mae_altitude_km']} km")
         vm4.metric("MAE Elevation Residual", f"{m['mae_elevation_deg']}°")
+
+        rm1, rm2, rm3, rm4 = st.columns(4)
+        rm1.metric("RMSE Latitude Residual", f"{m['rmse_latitude_deg']}°")
+        rm2.metric("RMSE Longitude Residual", f"{m['rmse_longitude_deg']}°")
+        rm3.metric("RMSE Altitude Residual", f"{m['rmse_altitude_km']} km")
+        rm4.metric("RMSE Elevation Residual", f"{m['rmse_elevation_deg']}°")
 
         st.markdown("#### 📋 Position Residuals Comparison Table")
         st.dataframe(val_res["comparison_df"], use_container_width=True)
