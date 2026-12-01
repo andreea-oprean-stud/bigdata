@@ -15,7 +15,6 @@ from src.data_ingestion.n2yo_client import N2YOClient
 from src.data_ingestion.celestrak_client import CelesTrakClient
 from src.orbital_engine.sgp4_engine import SGP4Engine
 from src.orbital_engine.pass_predictor import PassPredictor
-from src.orbital_engine.lakehouse_store import TLESilverStore
 
 logger = logging.getLogger(__name__)
 
@@ -45,19 +44,9 @@ def _residual_metrics(df: pd.DataFrame) -> Dict[str, float]:
 class OrbitalValidator:
     """Validates local SGP4 predictions against N2YO REST API and reference ephemeris."""
 
-    def __init__(
-        self,
-        n2yo_client: Optional[N2YOClient] = None,
-        celestrak_client: Optional[CelesTrakClient] = None,
-        tle_store: Optional[TLESilverStore] = None,
-    ):
+    def __init__(self, n2yo_client: Optional[N2YOClient] = None, celestrak_client: Optional[CelesTrakClient] = None):
         self.n2yo = n2yo_client or N2YOClient()
         self.celestrak = celestrak_client or CelesTrakClient()
-        self.tle_store = tle_store or TLESilverStore()
-
-    def _load_tle(self, norad_id: int) -> Optional[Dict[str, Any]]:
-        """TLEs are always served from the lake's silver zone (landed via CelesTrak when missing/expired)."""
-        return self.tle_store.get_or_ingest_tle(norad_id, fetcher=self.celestrak.get_tle_by_catnr)
 
     def validate_satellite_positions(
         self,
@@ -72,7 +61,7 @@ class OrbitalValidator:
         between local SGP4 engine and N2YO REST API.
         """
         # Fetch TLE
-        tle_data = self._load_tle(norad_id)
+        tle_data = self.celestrak.get_tle_by_catnr(norad_id)
         if not tle_data:
             return {"error": f"TLE for NORAD {norad_id} could not be retrieved."}
 
@@ -202,7 +191,7 @@ class OrbitalValidator:
         """
         Validates upcoming predicted pass events against N2YO radio/visual pass endpoint.
         """
-        tle_data = self._load_tle(norad_id)
+        tle_data = self.celestrak.get_tle_by_catnr(norad_id)
         if not tle_data:
             return {"error": f"TLE for NORAD {norad_id} not available."}
 

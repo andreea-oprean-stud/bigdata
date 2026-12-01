@@ -24,7 +24,7 @@ from src.data_ingestion import (
     SAMPLE_TLES,
     get_sample_satcat_df,
 )
-from src.orbital_engine import SGP4Engine, PassPredictor, SolarCalculator, TLESilverStore, PassGoldStore
+from src.orbital_engine import SGP4Engine, PassPredictor, SolarCalculator
 from src.big_data_pipeline import (
     SparkSessionManager,
     ParquetLakeManager,
@@ -114,8 +114,6 @@ def get_clients():
 
 
 celestrak_client, n2yo_client, spark_analytics, lake_mgr, benchmark_runner, validator, generator = get_clients()
-tle_store = TLESilverStore()
-pass_store = PassGoldStore()
 
 
 # ---------------- SIDEBAR: OBSERVER & SATELLITE SELECTION ---------------- #
@@ -168,15 +166,15 @@ with st.sidebar:
     st.caption(f"Parquet Lake: **{lake_stats['total_records']:,}** records ({lake_stats['total_size_mb']} MB)")
 
 
-# Load TLE data from the lake's silver zone (landed from CelesTrak when missing or expired)
-tle_data = tle_store.get_or_ingest_tle(int(current_norad_id), fetcher=celestrak_client.get_tle_by_catnr)
+# Load TLE data
+tle_data = celestrak_client.get_tle_by_catnr(int(current_norad_id))
 if not tle_data:
     st.error(f"Could not load TLE for NORAD ID {current_norad_id}. Falling back to ISS default.")
-    tle_store.upsert([SAMPLE_TLES[25544]], source="bundled_sample")
-    tle_data = tle_store.get_tle(25544)
+    tle_data = SAMPLE_TLES[25544]
+    tle_data["norad_id"] = 25544
 
-sat_engine = TLESilverStore.engine_from_record(tle_data)
-sat_name = sat_engine.name
+sat_engine = SGP4Engine(tle_data["line1"], tle_data["line2"], name=tle_data.get("name", f"SAT-{current_norad_id}"))
+sat_name = tle_data.get("name", f"SAT-{current_norad_id}")
 tle_freshness = sat_engine.assess_tle_freshness()
 
 
@@ -300,9 +298,6 @@ with tabs[1]:
             duration_days=lookahead_days,
             min_elevation_deg=min_el_threshold,
         )
-    pass_store.save_passes(
-        pass_list, sat_engine.norad_id, obs_lat, obs_lon, obs_alt, observer_name=obs_name
-    )
 
     if not pass_list:
         st.warning(f"No passes above {min_el_threshold}° elevation found for {sat_name} in the next {lookahead_days} days.")

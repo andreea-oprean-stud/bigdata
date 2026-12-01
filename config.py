@@ -17,15 +17,6 @@ PROCESSED_DIR = DATA_DIR / "processed"
 PARQUET_LAKE_DIR = DATA_DIR / "parquet_lake"
 BENCHMARK_DIR = DATA_DIR / "benchmarks"
 
-# Unified Lakehouse zones (logical folders inside the single lake)
-LAKEHOUSE_DIR = DATA_DIR / os.getenv("LAKEHOUSE_DIR", "lakehouse")
-SILVER_DIR = LAKEHOUSE_DIR / "silver"
-GOLD_DIR = LAKEHOUSE_DIR / "gold"
-TLE_SILVER_DIR = SILVER_DIR / "tle_catalog"
-PASS_GOLD_DIR = GOLD_DIR / "pass_predictions"
-# Silver TLEs older than this (since ingestion) are re-ingested before being served to the orbital engine
-TLE_LAKE_TTL_HOURS = float(os.getenv("TLE_LAKE_TTL_HOURS", "24"))
-
 # Ensure directories exist
 for directory in [DATA_DIR, RAW_DIR, PROCESSED_DIR, PARQUET_LAKE_DIR, BENCHMARK_DIR]:
     directory.mkdir(parents=True, exist_ok=True)

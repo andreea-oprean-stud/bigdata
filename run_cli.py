@@ -7,7 +7,7 @@ import argparse
 import sys
 from datetime import datetime, timezone
 from src.data_ingestion import CelesTrakClient, N2YOClient, SAMPLE_TLES
-from src.orbital_engine import SGP4Engine, PassPredictor, TLESilverStore, PassGoldStore
+from src.orbital_engine import SGP4Engine, PassPredictor
 from src.big_data_pipeline import HistoricalOrbitalGenerator, ScalabilityBenchmark, SparkOrbitalAnalytics, ParquetLakeManager
 from config import OBSERVER_PRESETS, POPULAR_SATELLITES
 
@@ -35,14 +35,11 @@ def main():
         print(f"=======================================================\n")
 
         client = CelesTrakClient()
-        tle_store = TLESilverStore()
-        tle = tle_store.get_or_ingest_tle(args.satellite, fetcher=client.get_tle_by_catnr)
+        tle = client.get_tle_by_catnr(args.satellite)
         if not tle:
-            fallback_id = args.satellite if args.satellite in SAMPLE_TLES else 25544
-            tle_store.upsert([SAMPLE_TLES[fallback_id]], source="bundled_sample")
-            tle = tle_store.get_tle(fallback_id)
+            tle = SAMPLE_TLES.get(args.satellite, SAMPLE_TLES[25544])
 
-        engine = TLESilverStore.engine_from_record(tle)
+        engine = SGP4Engine(tle["line1"], tle["line2"], name=tle.get("name", "SAT"))
         predictor = PassPredictor(engine)
 
         freshness = engine.assess_tle_freshness()
@@ -57,11 +54,6 @@ def main():
         print(f"Found {len(passes)} passes above {args.min_elevation}° in the next {args.days} days:\n")
         for p in passes:
             print(f"• Pass #{p['pass_id']}: {p['aos_time_utc']} UTC -> Max El: {p['max_elevation_deg']}° at {p['tca_time_utc']} ({p['visibility_type']})")
-
-        saved_dir = PassGoldStore().save_passes(
-            passes, engine.norad_id, obs["lat"], obs["lon"], obs["alt"], observer_name=args.observer
-        )
-        print(f"\n💾 Pass predictions persisted to lake gold zone: {saved_dir}")
         print()
 
     elif args.generate:
