@@ -329,7 +329,9 @@ def create_folium_ground_track_map(
     m = folium.Map(
         location=[sat_lat, sat_lon],
         zoom_start=3,
-        tiles="CartoDB dark_matter",
+        tiles="https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+        attr="Esri",
+        control_scale=False,
     )
 
     # Add Ground Track Polyline
@@ -347,11 +349,14 @@ def create_folium_ground_track_map(
             segments.append(current_segment)
 
         for seg in segments:
-            folium.PolyLine(
+            plugins.AntPath(
                 seg,
                 color="#00f3ff",
+                pulse_color="#ffffff",
                 weight=3,
                 opacity=0.8,
+                delay=1200,
+                dash_array=[10, 20],
                 tooltip=f"Ground Track for {sat_name}",
             ).add_to(m)
 
@@ -383,3 +388,251 @@ def create_folium_ground_track_map(
         ).add_to(m)
 
     return m
+
+
+def create_live_leaflet_html_map(
+    sat_lat: float,
+    sat_lon: float,
+    sat_alt_km: float,
+    sat_name: str,
+    footprint_km: float,
+    ground_track: Optional[List[Dict[str, Any]]] = None,
+    obs_lat: Optional[float] = None,
+    obs_lon: Optional[float] = None,
+    obs_name: Optional[str] = None,
+    height_px: int = 460,
+) -> str:
+    """
+    Generates a standalone Leaflet 2D HTML map with client-side JavaScript animation.
+    Smoothly moves the satellite pin and visibility circle along the orbit and updates
+    tooltip coordinates every second without any Streamlit re-renders, iframe flashing, or map reloading.
+    """
+    import json
+
+    ephemeris_points = []
+    if ground_track:
+        for pt in ground_track:
+            dt_obj = pt.get("dt")
+            if dt_obj is not None:
+                ts = dt_obj.timestamp()
+            else:
+                ts = 0
+            ephemeris_points.append({
+                "ts": ts,
+                "lat": round(float(pt["lat"]), 4),
+                "lon": round(float(pt["lon"]), 4),
+                "alt": round(float(pt.get("alt_km", sat_alt_km)), 1),
+            })
+
+    # Segments for polyline splitting across antimeridian
+    segments = []
+    if ground_track and len(ground_track) > 1:
+        cur_seg = []
+        for pt in ground_track:
+            if cur_seg and abs(pt["lon"] - cur_seg[-1][1]) > 180:
+                segments.append(cur_seg)
+                cur_seg = []
+            cur_seg.append([round(float(pt["lat"]), 4), round(float(pt["lon"]), 4)])
+        if cur_seg:
+            segments.append(cur_seg)
+
+    obs_data = None
+    if obs_lat is not None and obs_lon is not None:
+        obs_data = {
+            "lat": float(obs_lat),
+            "lon": float(obs_lon),
+            "name": str(obs_name or "Ground Station"),
+        }
+
+    ephemeris_json = json.dumps(ephemeris_points)
+    segments_json = json.dumps(segments)
+    obs_json = json.dumps(obs_data)
+    sat_name_safe = json.dumps(sat_name)
+
+    html_content = f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <style>
+        html, body {{
+            margin: 0;
+            padding: 0;
+            height: 100%;
+            background-color: #0e1117;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            overflow: hidden;
+        }}
+        #map {{
+            width: 100%;
+            height: {height_px}px;
+            border-radius: 8px;
+            background: #0e1117;
+        }}
+        .sat-pulse-icon {{
+            background: rgba(255, 0, 85, 0.9);
+            border: 2px solid #ffffff;
+            border-radius: 50%;
+            box-shadow: 0 0 10px #ff0055, 0 0 20px #ff0055;
+        }}
+        .obs-icon {{
+            background: #00ff66;
+            border: 2px solid #ffffff;
+            border-radius: 50%;
+            box-shadow: 0 0 8px #00ff66;
+        }}
+        .leaflet-popup-content-wrapper, .leaflet-tooltip {{
+            background: #1a1f2c;
+            color: #ffffff;
+            border: 1px solid #2d3748;
+            border-radius: 6px;
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+            font-size: 12px;
+        }}
+        .leaflet-tooltip-top:before {{
+            border-top-color: #1a1f2c;
+        }}
+        .leaflet-control-attribution,
+        .leaflet-control-container .leaflet-bottom.leaflet-right,
+        .leaflet-control-container .leaflet-control-attribution {{
+            display: none !important;
+            visibility: hidden !important;
+            opacity: 0 !important;
+            pointer-events: none !important;
+            width: 0 !important;
+            height: 0 !important;
+        }}
+        .leaflet-control-layers {{
+            background: #1a1f2c !important;
+            color: #ffffff !important;
+            border: 1px solid #2d3748 !important;
+            border-radius: 6px !important;
+            font-size: 11px !important;
+        }}
+        .leaflet-control-layers-toggle {{
+            background-color: #1a1f2c !important;
+        }}
+    </style>
+</head>
+<body>
+    <div id="map"></div>
+    <script>
+        const map = L.map('map', {{
+            center: [{sat_lat}, {sat_lon}],
+            zoom: 3,
+            minZoom: 2,
+            maxZoom: 18,
+            attributionControl: false,
+        }});
+
+        const darkLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{{z}}/{{y}}/{{x}}', {{
+            maxZoom: 16,
+            attribution: '',
+        }});
+
+        const satLayer = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{{z}}/{{y}}/{{x}}', {{
+            maxZoom: 18,
+            attribution: '',
+        }});
+
+        darkLayer.addTo(map);
+
+        L.control.layers({{
+            "Dark Theme": darkLayer,
+            "Satellite Earth": satLayer,
+        }}, null, {{ position: 'topright' }}).addTo(map);
+
+        // Draw Ground Track Polylines
+        const segments = {segments_json};
+        segments.forEach(seg => {{
+            L.polyline(seg, {{
+                color: '#00f3ff',
+                weight: 2.5,
+                opacity: 0.75,
+                dashArray: '6, 8',
+            }}).addTo(map);
+        }});
+
+        // Add Observer Station Marker
+        const obsData = {obs_json};
+        if (obsData) {{
+            const obsIcon = L.divIcon({{
+                className: 'obs-icon',
+                iconSize: [12, 12],
+                iconAnchor: [6, 6]
+            }});
+            L.marker([obsData.lat, obsData.lon], {{ icon: obsIcon }})
+                .addTo(map)
+                .bindTooltip(`📍 <b>${{obsData.name}}</b><br>Lat: ${{obsData.lat.toFixed(2)}}°, Lon: ${{obsData.lon.toFixed(2)}}°`);
+        }}
+
+        // Footprint Circle
+        const footprintRadiusM = {footprint_km} * 1000.0;
+        const satCircle = L.circle([{sat_lat}, {sat_lon}], {{
+            radius: footprintRadiusM,
+            color: '#00f3ff',
+            weight: 1,
+            fillColor: '#00f3ff',
+            fillOpacity: 0.12,
+        }}).addTo(map);
+
+        // Satellite Marker
+        const satIcon = L.divIcon({{
+            className: 'sat-pulse-icon',
+            iconSize: [14, 14],
+            iconAnchor: [7, 7]
+        }});
+        const satMarker = L.marker([{sat_lat}, {sat_lon}], {{ icon: satIcon }}).addTo(map);
+        satMarker.bindTooltip('', {{ permanent: false, direction: 'top', offset: [0, -8] }});
+
+        const ephemeris = {ephemeris_json};
+        const satName = {sat_name_safe};
+
+        function updatePosition() {{
+            const nowSec = Date.now() / 1000;
+            if (!ephemeris || ephemeris.length < 2) {{
+                satMarker.setTooltipContent(`🛰️ <b>${{satName}}</b><br>Lat: {sat_lat:.2f}°, Lon: {sat_lon:.2f}°<br>Alt: {sat_alt_km:.0f} km`);
+                return;
+            }}
+
+            let idx = 0;
+            while (idx < ephemeris.length - 2 && ephemeris[idx + 1].ts < nowSec) {{
+                idx++;
+            }}
+
+            const p0 = ephemeris[idx];
+            const p1 = ephemeris[idx + 1];
+            let curLat = p0.lat;
+            let curLon = p0.lon;
+            let curAlt = p0.alt;
+
+            if (p1 && p1.ts > p0.ts) {{
+                const fraction = Math.max(0, Math.min(1, (nowSec - p0.ts) / (p1.ts - p0.ts)));
+                curLat = p0.lat + fraction * (p1.lat - p0.lat);
+                let dLon = p1.lon - p0.lon;
+                if (Math.abs(dLon) < 180) {{
+                    curLon = p0.lon + fraction * dLon;
+                }} else {{
+                    curLon = fraction < 0.5 ? p0.lon : p1.lon;
+                }}
+                curAlt = p0.alt + fraction * (p1.alt - p0.alt);
+            }}
+
+            while (curLon > 180) curLon -= 360;
+            while (curLon < -180) curLon += 360;
+
+            const latLng = [curLat, curLon];
+            satMarker.setLatLng(latLng);
+            satCircle.setLatLng(latLng);
+            satMarker.setTooltipContent(`🛰️ <b>${{satName}}</b><br>Lat: ${{curLat.toFixed(2)}}°, Lon: ${{curLon.toFixed(2)}}°<br>Alt: ${{curAlt.toFixed(0)}} km`);
+        }}
+
+        setInterval(updatePosition, 1000);
+        updatePosition();
+    </script>
+</body>
+</html>
+"""
+    return html_content
