@@ -10,6 +10,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from streamlit_folium import st_folium
+import streamlit.components.v1 as components
 
 from config import (
     POPULAR_SATELLITES,
@@ -38,6 +39,7 @@ from src.utils import (
     create_polar_sky_chart,
     create_pass_elevation_profile,
     create_folium_ground_track_map,
+    create_live_leaflet_html_map,
     format_lat_lon,
     haversine_distance_km,
 )
@@ -48,12 +50,101 @@ st.set_page_config(
     page_icon="🛰️",
     layout="wide",
     initial_sidebar_state="expanded",
+    menu_items={
+        "Get Help": None,
+        "Report a bug": None,
+        "About": None,
+    },
 )
 
 # Custom CSS for modern dark-themed aerospace UI
 st.markdown(
     """
     <style>
+    /* Hide Deploy button and hamburger menu */
+    #MainMenu {visibility: hidden !important; display: none !important;}
+    footer {visibility: hidden !important; display: none !important;}
+    header {visibility: hidden !important; display: none !important;}
+    .stAppDeployButton {visibility: hidden !important; display: none !important;}
+    [data-testid="stDeployButton"] {visibility: hidden !important; display: none !important;}
+    [data-testid="stToolbar"] {visibility: hidden !important; display: none !important;}
+    [data-testid="stHeader"] {visibility: hidden !important; display: none !important;}
+    [data-testid="stHeaderActionElements"] {visibility: hidden !important; display: none !important;}
+    [data-testid="stSidebarHeader"] {visibility: hidden !important; display: none !important;}
+    [data-testid="stSidebarCollapseButton"] {visibility: hidden !important; display: none !important;}
+    [data-testid="stLogoSpacer"] {visibility: hidden !important; display: none !important;}
+    /* Hide clear cache, toasts, notifications and modal popups */
+    [data-testid="stModal"],
+    [data-testid="stDialog"],
+    div[role="dialog"],
+    [data-testid="stToast"],
+    .stToast,
+    [data-testid="stStatusWidget"],
+    .stStatusWidget,
+    [data-testid="stNotification"],
+    .stNotification {
+        display: none !important;
+        visibility: hidden !important;
+        opacity: 0 !important;
+        pointer-events: none !important;
+    }
+    /* Remove resize handles, elements and cursor */
+    [data-testid="stSidebarResizeHandle"],
+    [data-testid="stSidebarResizer"],
+    [data-testid="stSidebar"] [class*="resize"],
+    [data-testid="stSidebar"] [class*="Resizer"],
+    [data-testid="stSidebar"] [class*="ResizeHandle"],
+    [data-testid="stSidebar"] ~ [class*="resize"],
+    [data-testid="stSidebar"] ~ [class*="Resizer"] {
+        display: none !important;
+        visibility: hidden !important;
+        pointer-events: none !important;
+        cursor: default !important;
+        width: 0px !important;
+    }
+
+    *[style*="col-resize"],
+    *[style*="ew-resize"],
+    *[style*="w-resize"],
+    *[style*="e-resize"] {
+        cursor: default !important;
+        pointer-events: none !important;
+    }
+
+    /* Fixed sidebar width and disable resizing */
+    [data-testid="stSidebar"],
+    section[data-testid="stSidebar"],
+    [data-testid="stSidebar"] > div:first-child {
+        min-width: 330px !important;
+        max-width: 330px !important;
+        width: 330px !important;
+        cursor: default;
+    }
+
+    /* Reduce top padding for main content and sidebar */
+    .block-container,
+    .stMainBlockContainer,
+    [data-testid="stAppViewBlockContainer"],
+    .main .block-container {
+        padding-top: 1.5rem !important;
+        padding-bottom: 2rem !important;
+    }
+
+    [data-testid="stSidebar"] .block-container,
+    [data-testid="stSidebarContent"],
+    .stSidebar .block-container {
+        padding-top: 0rem !important;
+    }
+
+    [data-testid="stSidebarUserContent"] {
+        padding-top: 0rem !important;
+    }
+
+    /* Remove horizontal dividers/separators in sidebar */
+    [data-testid="stSidebar"] hr {
+        display: none !important;
+    }
+
     .main-header {
         font-size: 2.2rem;
         font-weight: 700;
@@ -153,7 +244,6 @@ else:
 st.sidebar.caption(f"Coordinates: {format_lat_lon(obs_lat, obs_lon)} | Alt: {obs_alt:.0f}m")
 
 # 2. Target Satellite Configuration
-st.sidebar.markdown("---")
 st.sidebar.subheader("🎯 Target Satellite")
 sat_selection_mode = st.sidebar.radio("Satellite Selection", ["Popular Satellites", "NORAD ID / Custom"], index=0)
 
@@ -166,7 +256,6 @@ else:
 
 # Fetch TLE for target satellite
 with st.sidebar:
-    st.markdown("---")
     st.subheader("⚙️ System Status")
     n2yo_key_input = st.text_input("N2YO API Key (Optional)", value=n2yo_client.api_key, type="password")
     if n2yo_key_input != n2yo_client.api_key:
@@ -203,9 +292,7 @@ tabs = st.tabs([
     "🔭 Pass Predictor & Sky Radar",
     "📚 NORAD SATCAT Explorer",
     "⚡ Spark Big Data Lake & Analytics",
-    "📊 Scalability & Storage Benchmarks",
     "🧪 Validation & Reference Engine",
-    "ℹ️ Architecture & Proposal",
 ])
 
 
@@ -215,27 +302,42 @@ tabs = st.tabs([
 with tabs[0]:
     st.subheader(f"Live Telemetry & Orbital Ephemeris: **{sat_name}** (NORAD {current_norad_id})")
 
-    now_utc = datetime.now(timezone.utc)
-    current_pos = sat_engine.get_geodetic_position(now_utc)
-    current_topo = sat_engine.get_topocentric_coordinates(now_utc, obs_lat, obs_lon, obs_alt)
-    sol_vis = SolarCalculator.evaluate_pass_visibility(
-        obs_lat, obs_lon, current_pos["latitude"], current_pos["longitude"], current_pos["altitude_km"], now_utc
-    )
+    # Isolated lightweight fragment: updates metric cards smoothly every 2s with ZERO map flashing
+    @st.fragment(run_every="2s")
+    def render_live_metrics_hud():
+        now_utc = datetime.now(timezone.utc)
+        cur_pos = sat_engine.get_geodetic_position(now_utc)
+        cur_topo = sat_engine.get_topocentric_coordinates(now_utc, obs_lat, obs_lon, obs_alt)
+        vis_status = SolarCalculator.evaluate_pass_visibility(
+            obs_lat, obs_lon, cur_pos["latitude"], cur_pos["longitude"], cur_pos["altitude_km"], now_utc
+        )
 
-    # Telemetry Metric Row
-    c1, c2, c3, c4, c5, c6 = st.columns(6)
-    c1.metric("Latitude", f"{current_pos['latitude']:.2f}°")
-    c2.metric("Longitude", f"{current_pos['longitude']:.2f}°")
-    c3.metric("Altitude", f"{current_pos['altitude_km']:.1f} km")
-    c4.metric("Orbital Velocity", f"{current_pos['velocity_km_s']:.2f} km/s")
-    c5.metric("Observer Elevation", f"{current_topo['elevation_deg']:.1f}°")
-    c6.metric("Slant Range", f"{current_topo['range_km']:.0f} km")
+        c1, c2, c3, c4, c5, c6 = st.columns(6)
+        c1.metric("Latitude", f"{cur_pos['latitude']:.2f}°")
+        c2.metric("Longitude", f"{cur_pos['longitude']:.2f}°")
+        c3.metric("Altitude", f"{cur_pos['altitude_km']:.1f} km")
+        c4.metric("Orbital Velocity", f"{cur_pos['velocity_km_s']:.2f} km/s")
+        c5.metric("Observer Elevation", f"{cur_topo['elevation_deg']:.1f}°")
+        c6.metric("Slant Range", f"{cur_topo['range_km']:.0f} km")
 
+        if vis_status.get("is_visually_visible"):
+            status_icon = "✨ Visually Observable"
+        elif vis_status.get("solar_elevation_deg", 0) > 0:
+            status_icon = "☀️ Observer in Daylight"
+        elif vis_status.get("satellite_sunlit"):
+            status_icon = "🛰️ Satellite Sunlit (Twilight)"
+        else:
+            status_icon = "🌑 Satellite In Shadow (Eclipse)"
+        st.caption(f"🟢 **Live Telemetry Stream Active** · Current UTC: `{now_utc.strftime('%Y-%m-%d %H:%M:%S UTC')}` · Status: **{status_icon}**")
+
+    render_live_metrics_hud()
     st.markdown("---")
 
-    # Compute Ground Track for +/- 45 minutes
-    track_start = now_utc - timedelta(minutes=30)
-    ground_track = sat_engine.compute_ground_track(track_start, duration_minutes=120, step_seconds=60)
+    # Compute high-resolution orbital path for smooth client-side animation
+    now_render_time = datetime.now(timezone.utc)
+    current_pos = sat_engine.get_geodetic_position(now_render_time)
+    track_start = now_render_time - timedelta(minutes=45)
+    ground_track = sat_engine.compute_ground_track(track_start, duration_minutes=120, step_seconds=30)
 
     col_3d, col_2d = st.columns([1, 1])
 
@@ -255,7 +357,7 @@ with tabs[0]:
 
     with col_2d:
         st.markdown("#### 🗺️ 2D Ground Track & Coverage Footprint")
-        folium_map = create_folium_ground_track_map(
+        live_map_html = create_live_leaflet_html_map(
             sat_lat=current_pos["latitude"],
             sat_lon=current_pos["longitude"],
             sat_alt_km=current_pos["altitude_km"],
@@ -265,26 +367,9 @@ with tabs[0]:
             obs_lat=obs_lat,
             obs_lon=obs_lon,
             obs_name=obs_name,
+            height_px=450,
         )
-        # [Member 4 - Dashboard & Integration] returned_objects=[] prevents streamlit-folium from
-        # emitting map-bounds events on mount/zoom that trigger an extra full-page Streamlit rerun.
-        st_folium(folium_map, height=450, width="100%", returned_objects=[])
-
-    # Orbit summary parameters
-    st.markdown("#### 📋 Two-Line Element (TLE) Details")
-    tle_col1, tle_col2 = st.columns([2, 1])
-    with tle_col1:
-        st.code(f"{tle_data['line1']}\n{tle_data['line2']}", language="text")
-    with tle_col2:
-        st.info(
-            f"**TLE Epoch:** {tle_freshness['tle_epoch_utc']} UTC ({tle_freshness['tle_age_days']} days old, "
-            f"**{tle_freshness['tle_status']}**)\n\n"
-            f"**Footprint Radius:** {current_pos['footprint_radius_km']:.0f} km\n\n"
-            f"**Sunlit Status:** {'☀️ Sunlit' if sol_vis['satellite_sunlit'] else '🌑 Eclipse / Shadow'}\n\n"
-            f"**Observer Sky:** {sol_vis['twilight_category']} (Solar El: {sol_vis['solar_elevation_deg']:.1f}°)"
-        )
-    if tle_freshness["tle_warning"]:
-        st.warning(tle_freshness["tle_warning"])
+        components.html(live_map_html, height=460)
 
 
 # =========================================================================
@@ -321,8 +406,6 @@ with tabs[1]:
         st.success(f"Found **{len(pass_list)}** upcoming passes for **{sat_name}** over **{obs_name}**!")
         if any(p["always_above_horizon"] for p in pass_list):
             st.info(f"{sat_name} stays above the horizon for the whole prediction window (geostationary-like orbit).")
-        if any(p["tle_status"] != "FRESH" for p in pass_list):
-            st.warning("Some passes are predicted far from the TLE epoch; see the 'TLE' column for reliability.")
 
         # Summary Table
         table_rows = []
@@ -427,22 +510,6 @@ with tabs[2]:
 
     st.markdown(f"**Showing {len(filtered_df):,} of {len(satcat_df):,} catalog records**")
     st.dataframe(filtered_df, use_container_width=True)
-
-    # TLE Validator Section
-    st.markdown("---")
-    st.subheader("🧪 TLE Format & Checksum Validator")
-    val_c1, val_c2 = st.columns([2, 1])
-    with val_c1:
-        custom_tle_l1 = st.text_input("TLE Line 1", value=tle_data["line1"])
-        custom_tle_l2 = st.text_input("TLE Line 2", value=tle_data["line2"])
-    with val_c2:
-        st.write("")
-        st.write("")
-        is_valid, msg = DataQualityValidator.validate_tle_pair(custom_tle_l1, custom_tle_l2)
-        if is_valid:
-            st.success("✅ **TLE Checksum & Schema Valid!**\n\nCompliant with NORAD standard.")
-        else:
-            st.error(f"❌ **TLE Validation Error:**\n\n{msg}")
 
 
 # =========================================================================
@@ -581,103 +648,15 @@ with tabs[3]:
                 )
                 fig_vel.update_layout(paper_bgcolor="#0e1117", plot_bgcolor="#131722", font=dict(color="white"))
                 st.plotly_chart(fig_vel, width="stretch")
-
-        # Interactive Spark SQL Console
-        st.markdown("---")
-        st.subheader("💻 Interactive Spark SQL Query Console")
-        default_query = "SELECT orbit_regime, COUNT(*) as objects, ROUND(AVG(altitude_km), 1) as avg_alt_km, ROUND(AVG(velocity_km_s), 2) as avg_vel_km_s FROM orbital_records GROUP BY orbit_regime ORDER BY objects DESC"
-        custom_sql = st.text_area("Enter Spark SQL Query (Table name: orbital_records)", value=default_query, height=80)
-        if st.button("▶️ Execute Spark SQL", type="primary"):
-            sql_res = spark_analytics.execute_custom_sql(custom_sql)
-            if sql_res["success"]:
-                st.success(f"Query executed in **{sql_res['execution_time_sec']} seconds** ({sql_res['rows_returned']} rows returned):")
-                st.dataframe(sql_res["data"], use_container_width=True)
-            else:
-                st.error(f"Spark SQL Error: {sql_res['error']}")
+                
     else:
         st.info("The Parquet Lake is currently empty. Click 'Generate Large-Scale Orbital Records' above to populate it.")
 
 
 # =========================================================================
-# TAB 5: SCALABILITY & STORAGE BENCHMARKS
+# TAB 5: VALIDATION & REFERENCE ENGINE
 # =========================================================================
 with tabs[4]:
-    st.subheader("📊 Big Data Scalability & Storage Efficiency Benchmarking")
-    st.markdown("Answers the proposal's primary research question: *'Evaluate data-processing speed, storage efficiency, and scalability.'*")
-
-    bench_c1, bench_c2 = st.columns([1, 1])
-
-    with bench_c1:
-        st.markdown("#### 💾 Storage Compression Test (CSV vs Parquet)")
-        comp_records = st.selectbox("Sample Size for Compression Benchmark", [20000, 50000, 100000], index=1)
-        if st.button("🧪 Run Storage Compression Benchmark", type="primary"):
-            with st.spinner("Writing CSV, Snappy Parquet, and Gzip Parquet..."):
-                storage_res = benchmark_runner.run_storage_efficiency_test(record_count=comp_records)
-                st.success(f"Completed! Parquet achieved **{storage_res['snappy_compression_ratio']}x** compression ratio with **{storage_res['storage_savings_pct']}%** storage savings.")
-
-    with bench_c2:
-        st.markdown("#### ⚡ Multi-Scale Ingestion & Query Benchmark")
-        if st.button("🚀 Run Multi-Scale Spark Benchmark (20k → 250k)", type="primary"):
-            with st.spinner("Running scalability tests across scales..."):
-                scale_df = benchmark_runner.run_scaling_benchmark([20000, 50000, 100000, 250000])
-                st.success("Scalability benchmark suite completed!")
-
-    # Display benchmark visualizations if available
-    latest_bench = benchmark_runner.get_latest_benchmark_results()
-
-    if latest_bench["storage_efficiency"]:
-        st.markdown("---")
-        st.markdown("### 🗜️ Storage Efficiency Comparison Results")
-        se = latest_bench["storage_efficiency"]
-
-        col_s1, col_s2, col_s3, col_s4 = st.columns(4)
-        col_s1.metric("Raw CSV Size", f"{se['csv_size_mb']} MB")
-        col_s2.metric("Parquet (Snappy)", f"{se['parquet_snappy_size_mb']} MB", f"-{se['storage_savings_pct']}%")
-        col_s3.metric("Parquet (Gzip)", f"{se['parquet_gzip_size_mb']} MB")
-        col_s4.metric("Snappy Ratio", f"{se['snappy_compression_ratio']}x")
-
-        fig_comp = go.Figure(data=[
-            go.Bar(name="Disk Footprint (MB)", x=["Raw CSV", "Parquet (Snappy)", "Parquet (Gzip)"], y=[se["csv_size_mb"], se["parquet_snappy_size_mb"], se["parquet_gzip_size_mb"]], marker_color=["#ff0055", "#00f3ff", "#00ff66"])
-        ])
-        fig_comp.update_layout(paper_bgcolor="#0e1117", plot_bgcolor="#131722", font=dict(color="white"), title="Storage Size Footprint (MB) for Identical Orbital Observations")
-        st.plotly_chart(fig_comp, use_container_width=True)
-
-    if latest_bench["scaling_benchmark"] is not None and not latest_bench["scaling_benchmark"].empty:
-        st.markdown("---")
-        st.markdown("### 📈 Spark Throughput & Query Latency Scaling")
-        sc_df = latest_bench["scaling_benchmark"]
-        st.dataframe(sc_df, use_container_width=True)
-
-        sc_c1, sc_c2 = st.columns(2)
-        with sc_c1:
-            fig_tp = px.line(
-                sc_df,
-                x="record_count",
-                y="throughput_records_s",
-                markers=True,
-                title="Pipeline Throughput (Records / Second) vs Data Volume",
-                color_discrete_sequence=["#00f3ff"],
-            )
-            fig_tp.update_layout(paper_bgcolor="#0e1117", plot_bgcolor="#131722", font=dict(color="white"))
-            st.plotly_chart(fig_tp, use_container_width=True)
-
-        with sc_c2:
-            fig_lat = px.line(
-                sc_df,
-                x="record_count",
-                y=["aggregation_query_s", "filtered_query_s"],
-                markers=True,
-                title="Spark SQL Aggregation Latency (Seconds) vs Data Volume",
-                color_discrete_sequence=["#ff0055", "#00ff66"],
-            )
-            fig_lat.update_layout(paper_bgcolor="#0e1117", plot_bgcolor="#131722", font=dict(color="white"))
-            st.plotly_chart(fig_lat, use_container_width=True)
-
-
-# =========================================================================
-# TAB 6: VALIDATION & REFERENCE ENGINE
-# =========================================================================
-with tabs[5]:
     st.subheader(f"🧪 Orbital Propagation Validation: **{sat_name}**")
     st.markdown("Validates local SGP4 orbital mechanics against N2YO REST API & reference ephemeris to quantify positional and elevation error residuals.")
 
@@ -718,36 +697,3 @@ with tabs[5]:
 
         st.markdown("#### 📋 Position Residuals Comparison Table")
         st.dataframe(val_res["comparison_df"], use_container_width=True)
-
-
-# =========================================================================
-# TAB 7: ARCHITECTURE & PROPOSAL
-# =========================================================================
-with tabs[6]:
-    st.subheader("🏛️ Big Data System Architecture & Proposal Overview")
-    st.markdown(
-        """
-        ### 📖 Project Title
-        **Big Data Platform for Satellite Pass Prediction Using NORAD Catalog Data and REST APIs**
-
-        ### 🎯 Problem Statement & Research Question
-        > **How can a scalable big data pipeline use satellite orbital data to predict passes over a selected location while efficiently processing large volumes of historical records?**
-
-        ### 🧱 Architecture Pipeline
-        1. **Data Ingestion (`data_ingestion`)**:
-           - Live REST ingestion from **N2YO.com** & **CelesTrak GP/SATCAT**.
-           - Checksum and TLE schema validation with automated cleaning and local raw cache.
-        2. **Orbital Calculation Engine (`orbital_engine`)**:
-           - High-precision SGP4 propagation (TEME to ECEF/Geodetic conversion via Bowring & GMST).
-           - Topocentric observer coordinate transformation (Azimuth, Elevation, Slant Range).
-           - Precise AOS/TCA/LOS pass prediction, solar illumination, and twilight optical visibility classification.
-        3. **Big Data Processing & Partitioned Parquet Lake (`big_data_pipeline`)**:
-           - **Apache Spark (PySpark)** for distributed historical record processing.
-           - Dual partitioned Parquet data lake (`orbit_regime`, `object_type`).
-           - Distributed analytics for space debris altitude density, orbital fleet distributions, and Keplerian profiles.
-           - Scalability and storage efficiency benchmarking (CSV vs Snappy Parquet vs Gzip Parquet).
-        4. **Visualization & Integration Dashboard (`dashboard`)**:
-           - Interactive multi-tab Streamlit interface.
-           - 3D Plotly Space Orbit Globe, 2D Folium Map, and Astronomical Polar Sky Radar charts.
-        """
-    )
