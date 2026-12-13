@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from typing import Tuple, Dict, Any
 import numpy as np
 
+from src.orbital_engine.sgp4_engine import J2000_JD, datetime_to_jday, gmst_radians
+
 EARTH_RADIUS_KM = 6378.137
 
 
@@ -19,27 +21,25 @@ class SolarCalculator:
     def get_solar_subpoint(dt: datetime) -> Tuple[float, float]:
         """
         Calculates sub-solar latitude and longitude (deg) for a given UTC datetime.
-        Accurate to within ~0.2 degrees.
+        Uses the Astronomical Almanac low-precision solar ephemeris (~0.01 deg for 1950-2050)
+        and GMST to rotate the Sun's right ascension into Earth-fixed longitude.
         """
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        
-        # Day of year
-        day_of_year = dt.timetuple().tm_yday
-        hour_fraction = dt.hour + dt.minute / 60.0 + dt.second / 3600.0
+        jd, fr = datetime_to_jday(dt)
+        n = (jd - J2000_JD) + fr
 
-        # Solar declination approximation (deg)
-        declination = -23.44 * math.cos(math.radians((360 / 365.25) * (day_of_year + 10)))
+        mean_lon = (280.460 + 0.9856474 * n) % 360.0
+        mean_anomaly = math.radians((357.528 + 0.9856003 * n) % 360.0)
+        ecliptic_lon = math.radians(
+            mean_lon + 1.915 * math.sin(mean_anomaly) + 0.020 * math.sin(2.0 * mean_anomaly)
+        )
+        obliquity = math.radians(23.439 - 0.0000004 * n)
 
-        # Equation of time approximation (minutes)
-        b = math.radians((360 / 365.0) * (day_of_year - 81))
-        eot = 9.87 * math.sin(2 * b) - 7.53 * math.cos(b) - 1.5 * math.sin(b)
+        right_ascension = math.atan2(math.cos(obliquity) * math.sin(ecliptic_lon), math.cos(ecliptic_lon))
+        declination = math.degrees(math.asin(math.sin(obliquity) * math.sin(ecliptic_lon)))
 
-        # Greenwich solar time -> sub-solar longitude
-        solar_noon_utc = 12.0 - (eot / 60.0)
-        sub_solar_lon = (solar_noon_utc - hour_fraction) * 15.0
+        sub_solar_lon = math.degrees(right_ascension - gmst_radians(jd + fr))
         # Normalize longitude between -180 and 180
-        sub_solar_lon = (sub_solar_lon + 180) % 360 - 180
+        sub_solar_lon = (sub_solar_lon + 180.0) % 360.0 - 180.0
 
         return declination, sub_solar_lon
 

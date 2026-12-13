@@ -72,13 +72,12 @@ OBSERVER_PRESETS = {
     "Bucharest, Romania": {"lat": 44.4268, "lon": 26.1025, "alt": 75.0},
     "Cluj-Napoca, Romania": {"lat": 46.7712, "lon": 23.6236, "alt": 360.0},
     "Timisoara, Romania": {"lat": 45.7489, "lon": 21.2087, "alt": 90.0},
-    "London, United Kingdom": {"lat": 51.5074, "lon": -0.1278, "alt": 25.0},
-    "New York, USA": {"lat": 40.7128, "lon": -74.0060, "alt": 10.0},
-    "Tokyo, Japan": {"lat": 35.6762, "lon": 139.6503, "alt": 40.0},
-    "Sydney, Australia": {"lat": -33.8688, "lon": 151.2093, "alt": 20.0},
-    "Berlin, Germany": {"lat": 52.5200, "lon": 13.4050, "alt": 34.0},
-    "Paris, France": {"lat": 48.8566, "lon": 2.3522, "alt": 35.0},
-    "Cape Town, South Africa": {"lat": -33.9249, "lon": 18.4241, "alt": 20.0},
+    "Iasi, Romania": {"lat": 47.1585, "lon": 27.6014, "alt": 70.0},
+    "Brasov, Romania": {"lat": 45.6580, "lon": 25.6012, "alt": 625.0},
+    "Constanta, Romania": {"lat": 44.1792, "lon": 28.6498, "alt": 25.0},
+    "Craiova, Romania": {"lat": 44.3302, "lon": 23.7949, "alt": 100.0},
+    "Sibiu, Romania": {"lat": 45.7983, "lon": 24.1256, "alt": 415.0},
+    "Oradea, Romania": {"lat": 47.0465, "lon": 21.9189, "alt": 130.0},
 }
 
 # Spark Configuration Defaults

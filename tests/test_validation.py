@@ -3,7 +3,8 @@ Unit Tests for Validation Engine.
 """
 
 import unittest
-from src.validation.comparator import OrbitalValidator
+
+from src.validation.comparator import OrbitalValidator, wrapped_angle_diff_deg
 
 
 class TestValidation(unittest.TestCase):
@@ -26,6 +27,12 @@ class TestValidation(unittest.TestCase):
         self.assertIn("comparison_df", res)
         self.assertTrue(res["metrics"]["validation_passed"])
         self.assertLess(res["metrics"]["mae_latitude_deg"], 0.1)
+        self.assertGreaterEqual(res["metrics"]["rmse_latitude_deg"], res["metrics"]["mae_latitude_deg"])
+
+    def test_longitude_residual_wraps_across_antimeridian(self):
+        self.assertAlmostEqual(wrapped_angle_diff_deg(179.9, -179.9), 0.2, places=6)
+        self.assertAlmostEqual(wrapped_angle_diff_deg(359.5, 0.5), 1.0, places=6)
+        self.assertAlmostEqual(wrapped_angle_diff_deg(10.0, 30.0), 20.0, places=6)
 
 
 if __name__ == "__main__":

@@ -4,11 +4,15 @@ Handles writing, partitioning, and querying large orbital position datasets.
 """
 
 import os
+import uuid
 import shutil
 import logging
 from pathlib import Path
 from typing import Dict, List, Any, Optional
 import pandas as pd
+import pyarrow as pa
+import pyarrow.dataset as ds
+import pyarrow.parquet as pq
 from pyspark.sql import SparkSession, DataFrame
 from pyspark.sql.types import (
     StructType,
@@ -24,6 +28,9 @@ from config import PARQUET_LAKE_DIR
 from src.big_data_pipeline.spark_manager import SparkSessionManager
 
 logger = logging.getLogger(__name__)
+
+# Cache whether Spark's native Hadoop LocalFileSystem works on this host
+_USE_PYARROW_FALLBACK = False
 
 # Canonical Orbital Position Schema
 ORBITAL_RECORD_SCHEMA = StructType([
@@ -45,6 +52,112 @@ ORBITAL_RECORD_SCHEMA = StructType([
 ])
 
 
+def _is_windows_hadoop_error(exc: Exception) -> bool:
+    """Detects Hadoop NativeIO$Windows / FileUtil errors when winutils.exe is absent on Windows."""
+    msg = str(exc)
+    return (
+        "NativeIO$Windows" in msg
+        or "UnsatisfiedLinkError" in msg
+        or "winutils" in msg.lower()
+        or "Unable to clear output directory" in msg
+    )
+
+
+def _clear_parquet_files(target_dir: Path) -> None:
+    """Removes existing Parquet and marker files, ignoring OneDrive-locked empty dirs."""
+    if not target_dir.exists():
+        return
+    for pattern in ("*.parquet", "*.crc", "_SUCCESS"):
+        for f in target_dir.rglob(pattern):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+    shutil.rmtree(target_dir, ignore_errors=True)
+
+
+def write_parquet_partitioned(
+    df: DataFrame,
+    target_dir: Path,
+    mode: str = "overwrite",
+    partition_cols: Optional[List[str]] = None,
+    compression: str = "snappy",
+) -> Path:
+    """
+    Writes a Spark DataFrame to a partitioned Parquet directory.
+    Uses Spark's native writer first; falls back to PyArrow on Windows if Hadoop NativeIO is unavailable.
+    """
+    global _USE_PYARROW_FALLBACK
+    if partition_cols is None:
+        partition_cols = ["orbit_regime", "object_type"]
+    target_dir = Path(target_dir)
+
+    if mode == "overwrite":
+        _clear_parquet_files(target_dir)
+
+    if not _USE_PYARROW_FALLBACK:
+        try:
+            (
+                df.write.mode(mode)
+                .option("compression", compression)
+                .partitionBy(*partition_cols)
+                .parquet(str(target_dir))
+            )
+            return target_dir
+        except Exception as exc:
+            if not _is_windows_hadoop_error(exc):
+                raise
+            _USE_PYARROW_FALLBACK = True
+            logger.warning("Hadoop NativeIO unavailable on Windows; using PyArrow partitioned Parquet writer.")
+
+    if mode == "overwrite":
+        _clear_parquet_files(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    pdf = df.toPandas()
+    if "timestamp" in pdf.columns:
+        pdf["timestamp"] = pd.to_datetime(pdf["timestamp"], utc=True)
+
+    table = pa.Table.from_pandas(pdf, preserve_index=False)
+    pq.write_to_dataset(
+        table,
+        root_path=str(target_dir),
+        partition_cols=partition_cols,
+        compression=compression,
+        basename_template=f"part-{uuid.uuid4().hex}-{{i}}.parquet",
+    )
+    return target_dir
+
+
+def read_parquet_dir(
+    spark: SparkSession,
+    target_dir: Path,
+    schema: Optional[StructType] = ORBITAL_RECORD_SCHEMA,
+) -> DataFrame:
+    """
+    Reads a partitioned Parquet directory into a Spark DataFrame.
+    Uses Spark's native reader first; falls back to PyArrow on Windows if Hadoop NativeIO is unavailable.
+    """
+    global _USE_PYARROW_FALLBACK
+    target_dir = Path(target_dir)
+    if not _USE_PYARROW_FALLBACK:
+        try:
+            return spark.read.parquet(str(target_dir))
+        except Exception as exc:
+            if not _is_windows_hadoop_error(exc):
+                raise
+            _USE_PYARROW_FALLBACK = True
+            logger.warning("Hadoop NativeIO unavailable on Windows; using PyArrow partitioned Parquet reader.")
+
+    dataset = ds.dataset(str(target_dir), format="parquet", partitioning="hive")
+    pdf = dataset.to_table().to_pandas()
+    if schema is not None:
+        expected_cols = [f.name for f in schema.fields]
+        pdf = pdf[[c for c in expected_cols if c in pdf.columns]]
+        return spark.createDataFrame(pdf, schema=schema)
+    return spark.createDataFrame(pdf)
+
+
 class ParquetLakeManager:
     """Manages Parquet Lake storage with dual partitioning (orbit_regime, object_type)."""
 
@@ -58,22 +171,24 @@ class ParquetLakeManager:
         df: DataFrame,
         mode: str = "overwrite",
         partition_cols: Optional[List[str]] = None,
+        compression: str = "snappy",
     ) -> Path:
         """Writes Spark DataFrame to partitioned Parquet lake."""
         if partition_cols is None:
             partition_cols = ["orbit_regime", "object_type"]
 
         logger.info(f"Writing DataFrame to Parquet Lake at {self.lake_dir} (partitions: {partition_cols})...")
-        (
-            df.write.mode(mode)
-            .partitionBy(*partition_cols)
-            .parquet(str(self.lake_dir))
+        return write_parquet_partitioned(
+            df,
+            self.lake_dir,
+            mode=mode,
+            partition_cols=partition_cols,
+            compression=compression,
         )
-        return self.lake_dir
 
     def read_lake(self) -> DataFrame:
         """Reads complete Parquet Lake into Spark DataFrame."""
-        return self.spark.read.parquet(str(self.lake_dir))
+        return read_parquet_dir(self.spark, self.lake_dir, schema=ORBITAL_RECORD_SCHEMA)
 
     def get_lake_stats(self) -> Dict[str, Any]:
         """Calculates statistics on current Parquet Lake (file size, total records, partitions)."""
@@ -96,13 +211,18 @@ class ParquetLakeManager:
             if p.is_dir() and "=" in p.name
         ]
 
-        # Read row count via Spark
+        # Count rows fast via PyArrow metadata, falling back to Spark if needed
         try:
-            df = self.read_lake()
-            row_count = df.count()
-        except Exception as e:
-            logger.warning(f"Could not count rows in lake: {e}")
-            row_count = 0
+            if file_count > 0:
+                row_count = ds.dataset(str(self.lake_dir), format="parquet", partitioning="hive").count_rows()
+            else:
+                row_count = 0
+        except Exception:
+            try:
+                row_count = self.read_lake().count()
+            except Exception as e:
+                logger.warning(f"Could not count rows in lake: {e}")
+                row_count = 0
 
         return {
             "exists": True,
