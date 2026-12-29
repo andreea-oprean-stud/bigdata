@@ -31,44 +31,104 @@ _List of Figures and List of Tables: add after the content is finalized._
 
 ## 1. Introduction
 
-_Introduces the topic, motivates the work and states exactly what the project sets out to achieve._
+The International Space Station (ISS) completes [about 16 orbits each day](https://www.nasa.gov/spot-the-station/), but only some bring it above the horizon in Bucharest. The platform uses public orbital data to predict these **satellite passes** for a chosen location and to study the distribution of objects in Earth orbit.
 
 ### 1.1 Context and Motivation
-_Why satellite tracking matters: the growing number of cataloged objects (45,000+) in LEO/MEO/GEO/HEO, space situational awareness, observation scheduling, ground station planning and debris collision avoidance._
+
+A ground station needs pass times and antenna directions. Visual observers also need lighting information: the ISS can enter Earth's shadow and fade from view while radio contact remains possible.
+
+On 17 November 2026, the [European Space Agency (ESA)](https://sdup.esoc.esa.int/discosweb/statistics/) reported about 47,620 regularly tracked objects. Studying this population requires more than pass schedules. To compare debris counts across altitude bands, for example, analysts need historical positions linked to timestamps and catalog identifiers.
 
 ### 1.2 Problem Statement and Research Question
-_State the core question:_
+
+Sampling every 15 minutes can miss a pass that starts at 18:02 and ends at 18:09. Sampling every minute produces 15 times as many records. The table shows estimated daily volumes, not benchmark results.
+
+| Objects tracked | One sample every 15 minutes | One sample every minute |
+| ---: | ---: | ---: |
+| 200 | 19,200 | 288,000 |
+| 1,000 | 96,000 | 1,440,000 |
+| 10,000 | 960,000 | 14,400,000 |
+
 > **How can a scalable big data pipeline use satellite orbital data to predict passes over a selected location while efficiently processing large volumes of historical records?**
 
+The platform calculates passes on demand and stores historical positions relative to Earth. Switching from Bucharest to Cluj-Napoca changes the pass schedule without requiring a new historical dataset.
+
 ### 1.3 Objectives and Expected Outcomes
-_List the concrete deliverables: pass prediction (AOS/TCA/LOS), visual vs. radio pass classification, SATCAT metadata explorer, massive Spark ingestion, storage and scalability benchmarking._
+
+1. **Predict passes and visibility.** Report Acquisition of Signal (AOS), peak elevation time (reported as Time of Closest Approach, TCA), Loss of Signal (LOS) and duration. Mark potentially visible segments on a sky chart.
+2. **Explore the Satellite Catalog (SATCAT).** Link records by NORAD number and filter objects by type, orbit regime and owner in Streamlit.
+3. **Analyze orbital histories.** Query partitioned Parquet files with Apache Spark and support benchmarks with at least one million synthetic records.
+4. **Check predictions.** Compare coordinates and pass times with Skyfield and, when available, positions and viewing angles with N2YO.
+5. **Measure performance.** Track ingestion throughput and query latency. Compare file sizes and write times for uncompressed CSV and Parquet with Snappy or Gzip compression.
 
 ### 1.4 Scope and Limitations
-_What is in scope and what is explicitly excluded (e.g. synthetic historical data, single-node Spark, offline fallback mode)._
+
+Predictions exclude local obstructions, weather, apparent brightness and radio link quality. Cached orbital elements support offline use, but a maneuver can make older elements unreliable.
+
+Historical positions are model estimates, not telemetry. Repeated samples of one object count as separate records. Synthetic benchmarks measure processing costs on a single Spark host, not prediction accuracy or multi-node scaling.
 
 ### 1.5 Report Outline
-_A short roadmap of the remaining sections._
+
+Section 2 reviews the background and related work. Sections 3 and 4 describe the design and implementation. Sections 5 to 7 cover evaluation, discussion and future work.
 
 ---
 
 ## 2. Background and Related Work
 
-_Gives the reader the theory and context needed to follow the design and results, and positions the project against existing solutions._
-
 ### 2.1 Orbital Mechanics Fundamentals
-_Orbit regimes (LEO, MEO, GEO, HEO), the TLE format, and the reference frames used (TEME, ECEF, geodetic, topocentric ENU)._
+
+Orbit altitude and shape influence how a satellite moves across an observer's sky. The platform uses four broad regimes for catalog filtering and historical analysis.
+
+| Regime | Orbital characteristics | Implication for observation |
+| :--- | :--- | :--- |
+| Low Earth orbit (LEO) | Typically below 2,000 km, including the ISS. | A satellite can cross the sky in minutes, so timing matters for short passes. |
+| Medium Earth orbit (MEO) | Between LEO and the geosynchronous region, including many navigation satellites. | A satellite generally remains above the horizon longer than a LEO satellite. |
+| Geostationary orbit (GEO) | An equatorial, circular, prograde orbit about 35,786 km above Earth with a period of one sidereal day. | The satellite appears fixed in the sky and may remain above the horizon throughout the prediction window. |
+| High or highly elliptical orbit (HEO) | The project groups very high orbits and orbits with a large difference between apogee (highest point) and perigee (lowest point). | A satellite in an elliptical orbit moves slowest near apogee, which can extend coverage over a region. |
+
+These labels are analytical categories. For example, the platform uses an altitude band to identify GEO candidates; altitude alone cannot establish that a satellite is stationary relative to the ground.
+
+A [Two-Line Element set (TLE)](https://celestrak.org/NORAD/documentation/tle-fmt.php) describes an orbit at a reference time called the **epoch**. The first line contains the catalog number, epoch and drag term. The second describes the orbit's shape, orientation, satellite phase and mean motion. Both lines end with a checksum.
+
+The same satellite position serves two purposes. For a **map**, the engine rotates the position from the True Equator, Mean Equinox (TEME) frame into the Earth-Centered, Earth-Fixed (ECEF) frame using Greenwich Mean Sidereal Time (GMST). It then computes geodetic latitude, longitude and altitude on the World Geodetic System 1984 (WGS84) ellipsoid. For a **sky chart**, it subtracts the observer's ECEF position and expresses the difference in the local East-North-Up (ENU) frame. This gives azimuth (compass direction), elevation (angle above the horizon) and slant range (straight-line distance).
 
 ### 2.2 SGP4 Propagation Model
-_What SGP4 models (J2–J4 oblateness, atmospheric drag, lunar-solar perturbations) and why it is the right fit for TLE data._
+
+**Simplified General Perturbations 4 (SGP4)** predicts position and velocity at a requested time. TLEs contain mean orbital elements fitted for this model. Treating them as an unperturbed Keplerian orbit would discard part of the model used to produce them. [Vallado et al. (2006)](https://celestrak.org/publications/AIAA/2006-6753/) document the propagation algorithm and provide reference implementations and test cases.
+
+SGP4 accounts for Earth's non-spherical gravity through the J2, J3 and J4 terms and approximates atmospheric drag using the TLE's B* term. Its deep-space branch also models perturbations from the Moon and Sun. Prediction uncertainty generally grows with distance from the epoch, particularly after a maneuver or a change in atmospheric drag.
+
+For a complete pass, the application finds the rising and setting crossings of **0° elevation** and the highest point between them. The default **10° threshold** filters passes by their peak elevation; it does not move the start and end times to 10°. A pass qualifies as potentially visual if, at any sampled instant above the horizon, the satellite is sunlit and the Sun is at least 6° below the observer's horizon.
 
 ### 2.3 Big Data Technologies
-_Apache Spark (RDD/DataFrame/Spark SQL), columnar storage with Parquet, partitioning, compression codecs (Snappy, Gzip)._
+
+Apache Spark distributes work across partitions. [Zaharia et al. (2012)](https://www.usenix.org/conference/nsdi12/technical-sessions/presentation/zaharia) introduced the **Resilient Distributed Dataset (RDD)**, a fault-tolerant collection of records that Spark can process in parallel. The platform uses PySpark DataFrames and [Spark SQL](https://spark.apache.org/docs/latest/sql-programming-guide.html) instead of manipulating RDDs directly. Named, typed columns allow Spark to plan filters and aggregations such as counting debris samples in each 50 km altitude band.
+
+[Apache Parquet](https://parquet.apache.org/docs/overview/) stores values by column. Consider a query for the mean altitude of LEO debris. The directory layout lets Spark skip other `orbit_regime` and `object_type` partitions. Within the selected files, Spark can read `altitude_km` without loading names, timestamps or velocities. These two optimizations are known as **partition pruning** and **column pruning**.
+
+The storage benchmark writes the same records as uncompressed comma-separated values (CSV) and as Parquet with Snappy or Gzip compression. Snappy prioritizes speed, while Gzip typically trades more processing time for smaller files. Measuring both file size and write time makes that trade-off observable for this dataset.
 
 ### 2.4 Data Sources
-_CelesTrak GP/SATCAT and N2YO REST APIs: data formats, access limits, update frequency and reliability._
+
+The NORAD catalog number connects three complementary sources. For example, identifier `25544` links the ISS catalog entry to its orbital elements and to predictions requested from N2YO.
+
+| Source | Data used by the platform | Access and update constraints |
+| :--- | :--- | :--- |
+| [CelesTrak General Perturbations (GP)](https://celestrak.org/NORAD/documentation/gp-data-formats.php) | TLE text for a single object or a group of satellites. | Public access without an API key. The feed updates every two hours. The legacy TLE format cannot represent CelesTrak's six-digit catalog numbers. |
+| [CelesTrak SATCAT](https://celestrak.org/satcat/satcat-format.php) | CSV metadata including object type, owner, launch date, apogee and perigee. | Public catalog updated once or twice per day. An entry can remain in the catalog after the object has left orbit. |
+| [N2YO REST API](https://www.n2yo.com/api/) | JSON predictions of positions, visual passes and radio passes. | Requires an API key. The published hourly limits are 1,000 position requests and 100 requests for each pass endpoint. |
+
+[CelesTrak's usage policy](https://celestrak.org/usage-policy.php) asks clients to download data only once per update. The application normally reuses CelesTrak files for 24 hours after their last modification. The orbital engine checks freshness separately by comparing the TLE epoch with the prediction time. A newly downloaded file can therefore contain old elements.
+
+N2YO is optional: the platform computes passes locally. When live reference positions are unavailable, the comparator adds random perturbations to local predictions to exercise the reporting workflow. Errors against this simulated baseline do not establish real-world accuracy.
 
 ### 2.5 Existing Tools and Alternatives
-_Comparison with existing trackers (e.g. Heavens-Above, N2YO) and alternative processing/storage options (Dask, Pandas, MongoDB)._
+
+[Heavens-Above](https://www.heavens-above.com/) provides location-specific pass schedules and sky charts. N2YO exposes similar predictions through a programmable interface. This project combines local pass computation with a queryable history, so a user can examine a single ISS pass and then investigate how altitude or illumination varies across many objects.
+
+[Skyfield](https://rhodesmill.org/skyfield/earth-satellites.html) provides a useful comparison for coordinate transformations and pass timing. The tests give both implementations the same TLE, observer and time window. Because both use SGP4, agreement checks how the software converts positions and finds events, not whether the input orbit matches the satellite's actual trajectory.
+
+For smaller tables, pandas is sufficient and remains useful for catalog cleaning and dashboard output. [Dask DataFrame](https://docs.dask.org/en/stable/dataframe.html) offers parallel processing with a pandas-style interface. Spark was selected for its integrated SQL engine and [Parquet partition discovery](https://spark.apache.org/docs/latest/sql-data-sources-parquet.html). [MongoDB time series collections](https://www.mongodb.com/docs/manual/core/timeseries-collections/) would suit a service receiving individual measurements continuously. The present workload writes batches and aggregates selected columns, so partitioned files meet its needs without a separate database service.
 
 ---
 
