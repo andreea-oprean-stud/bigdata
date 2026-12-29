@@ -74,46 +74,260 @@ _Comparison with existing trackers (e.g. Heavens-Above, N2YO) and alternative pr
 
 ## 3. Requirements and System Design
 
-_Defines what the system must do and presents the architecture and the reasoning behind the technology choices._
-
 ### 3.1 Functional and Non-Functional Requirements
-_Required features, plus scalability, accuracy, resilience and usability targets._
+The platform is divided into five essential functional areas:
+
+| Area | Functional requirements |
+| :--- | :--- |
+| Data ingestion | Retrieve TLE and SATCAT data from CelesTrak and positions/pass data from N2YO. Cache responses for 24 hours and support offline sample data. |
+| Data quality | Validate TLE structure, NORAD identifiers, checksums, orbital periods, missing values and duplicate catalog identifiers. |
+| Orbital computation | Propagate TLE data using SGP4 and transform TEME positions into geodetic and observer-centred coordinates. |
+| Pass prediction | Calculate AOS, TCA, LOS, azimuth, elevation, duration, range and visual/radio pass classification. |
+| Big data analytics | Generate and store millions of synthetic or real observations in partitioned Parquet storage and execute Spark SQL analyses. |
+| Presentation | Provide real-time tracking, orbital maps, pass tables, sky-radar charts, catalog filtering and benchmark views. |
+| Validation | Compare local SGP4 values with live N2YO positions or the independent Skyfield implementation. |
+
+The principal non-functional requirements are:
+
+- **Scalability:** Generate at least 1,000,000 historical records while processing data in configurable chunks.
+- **Usability:** Supply a Streamlit interface and CLI commands requiring no manual invocation of internal Spark or SGP4 classes.
+- **Resilience:** Continue operating when REST services or API keys are unavailable through cache and fallback mechanisms.
+- **Performance:** Prefer vectorized generation and Arrow-based Spark interchange to reduce Python/Spark overhead.
+- **Portability:** Support Windows and other environments, including automatic selection of a Java 17+ installation for recent Spark versions.
+- **Data integrity:** Preserve a canonical schema and reject malformed TLE pairs and invalid SATCAT identifiers.
+- **Accuracy:** Target less than 0.1° latitude/longitude MAE and less than 2 km altitude error against available reference data.
+- **Responsiveness:** Refresh live dashboard metrics independently from the heavier orbital maps and analytical views.
+
 
 ### 3.2 Architecture Overview
-_The multi-tier design (ingestion, orbital engine, big data/storage, validation, presentation) with the architecture diagram (`arhitectura.png`) and data flow description._
+The system follows a modular, multi-tier architecture:
+
+1. **Ingestion tier:** CelesTrak supplies GP/TLE and SATCAT data, while N2YO supplies optional real-time position and pass information.
+2. **Quality and caching tier:** Raw responses are stored in `data/raw/` and validated before use.
+3. **Orbital engine:** SGP4 propagates the TLE state vectors. The resulting TEME coordinates are converted to ECEF, geodetic and ENU coordinates.
+4. **Pass prediction layer:** Elevation samples are used to detect horizon crossings. SciPy root finding refines AOS and LOS, while bounded minimization determines TCA.
+5. **Big data tier:** Apache Spark generates and ingests synthetic or real orbital histories. Records are written to partitioned Parquet storage.
+6. **Analytics tier:** Spark SQL performs distribution, debris-density, fleet and velocity analyses.
+7. **Presentation tier:** Streamlit displays interactive data tables and Plotly, Folium and polar sky visualizations.
+8. **Validation tier:** Residual calculations compare local predictions with N2YO or Skyfield reference values.
+
+The implementation is described by [app.py](D:/BIG%20DATA/bigdata/app.py), [SGP4 engine](D:/BIG%20DATA/bigdata/src/orbital_engine/sgp4_engine.py), [Spark pipeline](D:/BIG%20DATA/bigdata/src/big_data_pipeline/) and [validation module](D:/BIG%20DATA/bigdata/src/validation/comparator.py).
 
 ### 3.3 Component Design
-_Main classes and responsibilities: `CelesTrakClient`, `N2YOClient`, `DataQualityValidator`, `SGP4Engine`, `PassPredictor`, `SolarCalculator`, `ParquetLakeManager`, `SparkOrbitalAnalytics`, `ScalabilityBenchmark`, `OrbitalValidator`._
+
+| Component | Responsibility |
+| :--- | :--- |
+| `CelesTrakClient` | Retrieves TLE and SATCAT data, manages 24-hour caches and falls back to bundled sample data. |
+| `N2YOClient` | Provides live positions and pass endpoints, enforces a minimum call interval and operates in offline mode without a key. |
+| `DataQualityValidator` | Checks TLE lengths, line prefixes, NORAD identifier consistency, checksums and SATCAT data quality. |
+| `SGP4Engine` | Propagates TLE state vectors, calculates geodetic and topocentric coordinates and assesses TLE freshness. |
+| `PassPredictor` | Searches for horizon passes and refines AOS, TCA and LOS with numerical methods. |
+| `SolarCalculator` | Determines solar sub-point, observer solar elevation, satellite eclipse status and visual-pass suitability. |
+| `OrbitRegimeClassifier` | Standardizes objects as LEO, MEO, GEO, HEO or UNKNOWN using apogee, perigee or altitude. |
+| `HistoricalOrbitalGenerator` | Creates vectorized synthetic records or propagates real CelesTrak constellations into the lake. |
+| `ParquetLakeManager` | Writes, reads, partitions and inspects the Parquet lake. It includes a PyArrow fallback for Windows Hadoop limitations. |
+| `SparkOrbitalAnalytics` | Executes Spark SQL aggregations and compares full-lake scans with partition-pruned queries. |
+| `ScalabilityBenchmark` | Measures CSV/Parquet storage efficiency and processing throughput at different record counts. |
+| `OrbitalValidator` | Calculates MAE and RMSE residuals against N2YO or generated reference values. |
 
 ### 3.4 Data Models and Schema Design
-_Canonical Parquet orbital record schema (`ORBITAL_RECORD_SCHEMA`), SATCAT metadata model, partition keys (`orbit_regime`, `object_type`)._
+The canonical Parquet schema is defined in `ORBITAL_RECORD_SCHEMA` and contains identity, object classification, timestamp, orbital position, velocity, coverage and solar-light fields.
+
+| Field | Type | Purpose |
+| :--- | :--- | :--- |
+| `record_id` | String | Unique record identifier |
+| `norad_id` | Integer | NORAD catalog identifier |
+| `object_name` | String | Satellite or object name |
+| `object_type` | String | PAYLOAD, DEBRIS or ROCKET BODY |
+| `orbit_regime` | String | LEO, MEO, GEO or HEO |
+| `owner` | String | Operator or nation |
+| `timestamp` | Timestamp | Observation time in UTC |
+| `epoch_year` | Integer | Year of the observation |
+| `latitude`, `longitude` | Double | Sub-satellite position |
+| `altitude_km` | Double | Ellipsoidal altitude |
+| `velocity_km_s` | Double | Orbital velocity magnitude |
+| `footprint_radius_km` | Double | Approximate visible surface coverage radius |
+| `is_sunlit` | Boolean | Satellite eclipse/illumination state |
+| `solar_elevation_subpoint` | Double | Solar elevation at the sub-satellite position |
+
+SATCAT records are cleaned into snake-case fields, including `norad_id`, `object_name`, `object_type`, `owner`, `launch_date`, `period_min`, `inclination_deg`, `apogee_km` and `perigee_km`. The lake is physically partitioned by `orbit_regime` and `object_type`, allowing Spark to prune irrelevant directories during aggregation.
 
 ### 3.5 Technology Selection and Justification
-_Technology stack table and trade-off analysis: Spark vs. Dask/Pandas, Parquet vs. CSV/NoSQL, SGP4 vs. numerical integrators, Streamlit vs. Dash/React._
 
+| Technology | Rationale |
+| :--- | :--- |
+| Python | Single ecosystem for REST ingestion, scientific computation, Spark orchestration and dashboard development. |
+| Apache Spark/PySpark | Supports large-scale DataFrames, partition pruning and Spark SQL. The application uses `local[*]` for single-host parallelism. |
+| Apache Parquet | Provides schema enforcement, column pruning and much higher storage efficiency than CSV. |
+| SGP4 | The standard propagation model for NORAD TLE elements and significantly faster than numerical orbit integration. |
+| NumPy/SciPy | Supports vectorized sample generation and precise root finding for pass event timing. |
+| CelesTrak/N2YO REST APIs | Provide complementary catalog, TLE and real-time tracking data. |
+| Streamlit | Keeps the interface closely integrated with Python classes and Spark results. |
+| Plotly/Folium | Provide a 3D globe, ground-track map and interactive pass charts. |
+| Skyfield | Used independently in unit tests to verify coordinate and pass-event calculations. |
+
+Spark was selected instead of Pandas for the lake and analytical components because DataFrames scale beyond the memory of one NumPy/Pandas object and provide partition-aware SQL. Pandas remains appropriate for the small intermediate datasets exchanged with Spark and for dashboard rendering.
 ---
 
 ## 4. Implementation
 
-_Describes how each part of the design was built, module by module, with the key algorithms and engineering decisions._
-
 ### 4.1 Data Ingestion and Quality (`src/data_ingestion/`)
-_REST clients, rate limiting, TTL file cache, TLE checksum validation, SATCAT ETL, offline sample-data fallback._
+
+The CelesTrak client implements a cache-first retrieval strategy. It first checks a timestamped file, fetches live GP/TLE or SATCAT data when expired and finally uses stale cache or bundled sample data. N2YO endpoints are used only when a valid API key is configured; otherwise the application remains in SGP4 offline mode.
+
+TLE validation requires:
+
+- 69-character line lengths
+- `"1 "` and `"2 "` line prefixes
+- Matching NORAD identifiers
+- Correct modulo-10 checksums
+- Valid structure accepted by `sgp4.Satrec`
+
+SATCAT values are renamed and normalized, null primary identifiers are removed and duplicate NORAD entries are eliminated. Orbit regimes are assigned through a shared classification implementation so that SATCAT cleaning, synthetic ingestion and SGP4 engine output use identical rules.
+
+The REST fallback hierarchy is:
+
+1. Valid 24-hour cache
+2. Live REST response
+3. Bundled sample TLE/SATCAT data
+4. Stale cache
+
+This prevents API outages or missing credentials from stopping pass prediction.
 
 ### 4.2 Orbital Calculation Engine (`src/orbital_engine/`)
-_SGP4 propagation, TEME→ECEF→geodetic→ENU transforms, pass detection (AOS/TCA/LOS), solar position, eclipse and twilight visibility logic, orbit regime classification._
+
+`SGP4Engine` creates a `Satrec` object from a two-line element pair and propagates it at requested UTC timestamps.
+
+For each timestamp, the engine:
+
+1. Computes the TEME position and velocity.
+2. Rotates TEME coordinates to ECEF using GMST.
+3. Converts ECEF coordinates to geodetic latitude, longitude and altitude using Bowring's method.
+4. Computes the observer ECEF position.
+5. Transforms the satellite-observer vector into East, North and Up components.
+6. Returns azimuth, elevation and slant range.
+
+Pass prediction samples elevation at one-minute coarse intervals by default. An elevation of at least `0°` defines the geometric above-horizon state. SciPy's Brent method refines horizon crossings to approximately 0.1 seconds, and bounded scalar minimization determines the maximum elevation.
+
+For geostationary-like objects that never descend below the horizon, the pass predictor reports a window-clipped pass with truncated AOS and LOS fields.
+
+The solar module calculates:
+
+- Solar sub-point and declination
+- Solar elevation at the observer
+- Civil, nautical and astronomical twilight state
+- Umbra eclipse status
+- Naked-eye visual-pass eligibility
+
 
 ### 4.3 Big Data Pipeline (`src/big_data_pipeline/`)
-_Spark session management, historical record generator (chunking, Arrow optimization), dual-partitioned Parquet lake, Spark SQL analytics, benchmarking module._
+
+The Spark session is configured as a local cluster using `local[*]`. It sets:
+
+- 2 GB driver memory
+- Four shuffle partitions
+- Four-way default parallelism
+- Arrow-enabled PySpark conversion
+- Disabled Spark UI
+- A fixed local bind address
+
+The historical generator supports both synthetic and real datasets.
+
+Synthetic records are vectorized with NumPy using:
+
+- 70% LEO, 15% MEO, 12% GEO and 3% HEO distributions
+- 55% payload, 35% debris and 10% rocket-body distributions
+- Realistic altitude ranges
+- Velocity calculated from $v=\sqrt{GM/(R+h)}$
+- A 30-day randomized timestamp window
+- Randomized solar status and ownership
+
+Real datasets obtain a CelesTrak constellation, join each satellite with SATCAT metadata and propagate every object across the requested history using SGP4.
+
+Generated records are streamed into Spark in chunks rather than constructed as one large in-memory DataFrame. The resulting lake uses Hive-style partition directories:
+
+```text
+orbit_regime=<regime>/object_type=<type>/part-....parquet
+```
+
+The implementation has a PyArrow fallback for Windows environments where the Spark Hadoop filesystem is unavailable. This fallback converts a DataFrame to pandas, writes a partitioned PyArrow dataset and reads it back into Spark using the canonical schema.
+
+The analytical component provides:
+
+- Regime/object-type distribution
+- Debris density in 50 km altitude shells
+- Fleet ownership aggregation
+- Altitude/velocity sampling
+- Solar illumination ratio
+- Custom SQL execution
+- Partition-pruning latency comparison
+
+The benchmark module writes results to `data/benchmarks/` and measures CSV, Snappy and Gzip storage footprints plus Spark ingestion and SQL latency.
 
 ### 4.4 Dashboard and Integration (`app.py`, `src/utils/`, `run_cli.py`)
-_Streamlit tabs, 3D Plotly globe, Folium ground tracks, polar sky radar, CLI runner, and how the modules are wired together._
+The Streamlit application is organized into five tabs:
+
+1. **Real-Time Tracking:** Live telemetry, 3D Plotly orbit, 2D Folium ground track and coverage footprint.
+2. **Pass Predictor:** Pass summary table, AOS/TCA/LOS details, polar sky radar and elevation profile.
+3. **SATCAT Explorer:** Catalog filtering by object type, orbit regime and owner.
+4. **Spark Data Lake:** Lake population controls, synthetic/real ingestion, Spark metrics and distributed analytics.
+5. **Validation:** Local SGP4 residual measurements and live or offline reference comparison.
+
+The sidebar permits a preset or custom ground station and selection of a popular satellite or arbitrary NORAD identifier. The N2YO key and current Spark lake state are also displayed.
+
+The dashboard updates the live metrics every two seconds using a Streamlit fragment while keeping the heavier maps isolated. Spark analytical queries are cached for five minutes and refreshed when the lake file signature changes.
+
+The CLI exposes equivalent operations:
+
+- `--predict`
+- `--generate`
+- `--ingest-real`
+- `--benchmark`
+- `--stats`
 
 ### 4.5 Validation Module (`src/validation/`)
-_Comparator that checks local SGP4 output against N2YO and reference ephemeris using MAE/RMSE residuals._
+
+The comparator first obtains a valid TLE and propagates local coordinates for the requested sample period. If an N2YO key is available and the endpoint returns position samples, it computes residuals directly against those values.
+
+The validation metrics include latitude MAE/RMSE, longitude MAE/RMSE, altitude MAE/RMSE, elevation MAE/RMSE and azimuth MAE/RMSE. Longitude and azimuth differences are wrapped across the 180° and 360° seams.
+
+When no live reference is available, the validator uses a perturbed SGP4 reference model for offline testing. This fallback is explicitly identified as a synthetic baseline and is not used as evidence for real-world N2YO accuracy.
+
+Orbital unit tests also compare the implementation against Skyfield at 24 hourly sample positions and against Skyfield-derived pass events. The pass tests require sub-second or few-second agreement depending on the measured event.
 
 ### 4.6 Development Environment and Deployment
-_Dependencies, Java/Python requirements, configuration (`config.py`, `.env`), setup and run instructions._
+
+The primary dependencies are:
+
+- PySpark 3.5 or newer
+- Streamlit 1.30 or newer
+- `sgp4`, Skyfield and SciPy
+- Pandas, PyArrow and NumPy
+- Requests and `python-dotenv`
+- Plotly, Folium and `streamlit-folium`
+
+The application requires:
+
+- Python 3.10 or newer
+- Java 17 or newer for recent PySpark releases
+- Local disk storage for cached data and the Parquet lake
+- Optional N2YO API credentials
+
+Local deployment is:
+
+```bash
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+The dashboard is available at `http://localhost:8501`. Alternative terminal operations are available through [run_cli.py](D:/BIG%20DATA/bigdata/run_cli.py), for example:
+
+```bash
+python run_cli.py --predict --satellite 25544 --observer "Bucharest, Romania" --days 3
+python run_cli.py --generate 100000
+python run_cli.py --benchmark
+python run_cli.py --stats
+```
 
 ---
 
