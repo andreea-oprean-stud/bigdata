@@ -1,6 +1,6 @@
 # 🛰️ Big Data Platform for Satellite Pass Prediction & Orbital Object Analytics
 
-An end-to-end Big Data platform that collects orbital data through REST APIs, combines it with NORAD satellite catalog metadata (SATCAT), predicts upcoming satellite passes using high-accuracy **SGP4 propagation**, and scales to millions of historical position records using **Apache Spark (PySpark)** and partitioned **Parquet** storage.
+An end-to-end platform that collects orbital data through REST APIs, combines it with NORAD satellite catalog metadata (SATCAT), predicts satellite passes using **SGP4 propagation**, and processes historical position records with **Apache Spark (PySpark)** and partitioned **Parquet** storage. The application supports configurable historical generation; the checked-in single-machine benchmark measures up to 250,000 synthetic records.
 
 ---
 
@@ -28,7 +28,7 @@ This project addresses the core research question:
 - **Predict Upcoming Satellite Passes**: Computes exact Acquisition of Signal (AOS / Rise), Time of Closest Approach (TCA / Max Elevation), and Loss of Signal (LOS / Set) for any ground observer.
 - **Visual vs. Radio Pass Classification**: Automatically computes solar position, atmospheric twilight elevation ($\le -6^\circ$), and satellite eclipse status to determine naked-eye visibility.
 - **NORAD SATCAT Metadata Explorer**: Search, filter, and cross-reference cataloged objects (payloads, debris, rocket bodies) with live TLEs.
-- **Massive Historical Spark Ingestion**: Ingests, partitions, and analyzes millions of orbital observation records across LEO, MEO, GEO, and HEO regimes.
+- **Historical Spark Ingestion**: Generates synthetic histories or propagates real TLEs, then partitions and analyzes records across LEO, MEO, GEO, and HEO regimes. The checked-in performance results cover up to 250,000 synthetic records in local Spark mode.
 - **Storage & Scalability Benchmarking**: Rigorously evaluates processing throughput ($\text{records/sec}$) and storage efficiency (Raw CSV vs. Snappy Parquet vs. Gzip Parquet).
 
 ---
@@ -46,9 +46,9 @@ graph TD
     E -->|TEME -> ECEF -> ENU| F[Topocentric Coordinate Transform]
     F -->|AOS / TCA / LOS| G[Pass Prediction & Solar Eclipse Engine]
     
-    D -->|Historical & Synthetic Propagations| H[Apache Spark Distributed Pipeline]
+    D -->|Historical & Synthetic Propagations| H[Apache Spark local mode]
     H -->|Partition by Regime & Object Type| I[Partitioned Parquet Lake]
-    I -->|Spark SQL Queries| J[Distributed Analytics Engine]
+    I -->|Spark SQL Queries| J[Spark SQL Analytics]
     
     G --> K[Streamlit Interactive Dashboard]
     J --> K
@@ -65,7 +65,7 @@ graph TD
 | `src/data_ingestion/` | **Member 1: Data Ingestion** | CelesTrak REST & N2YO API integration, TLE checksum verification, SATCAT metadata ETL, caching with TTL, and data quality scoring. |
 | `src/orbital_engine/` | **Member 2: Orbital Calculations** | SGP4 propagation, TEME to Geodetic conversions, Topocentric (Azimuth, Elevation, Slant Range) coordinates, pass search, and solar illumination. |
 | `src/big_data_pipeline/` | **Member 3: Big Data Processing** | Apache Spark session manager, partitioned Parquet storage (`orbit_regime`, `object_type`), mass historical generator, and scalability benchmarking. |
-| `src/dashboard/` & `app.py` | **Member 4: Dashboard & Integration** | Streamlit multi-tab application, 3D Plotly Space Orbit Globe, 2D Folium ground tracks, astronomical Polar Sky Radar, and end-to-end integration. |
+| `app.py` & `src/utils/` | **Member 4: Dashboard & Integration** | Streamlit multi-tab application, 3D Plotly Space Orbit Globe, 2D Folium ground tracks, astronomical Polar Sky Radar, and end-to-end integration. |
 | `src/validation/` | **All Members: Validation** | Error residual comparator benchmarking local SGP4 predictions against N2YO REST API and reference ephemeris. |
 
 ---
@@ -78,9 +78,10 @@ graph TD
    $$\text{Azimuth } Az = \operatorname{atan2}(E, N) \pmod{360^\circ}$$
    $$\text{Elevation } El = \arcsin\left(\frac{U}{\rho}\right)$$
 3. **Pass Timing**:
-   - **AOS (Acquisition of Signal)**: Timestamp when $El \ge \theta_{\text{min}}$.
+   - **AOS (Acquisition of Signal)**: Rising crossing of the geometric horizon ($El = 0^\circ$).
    - **TCA (Time of Closest Approach)**: Timestamp of maximum elevation.
-   - **LOS (Loss of Signal)**: Timestamp when $El < \theta_{\text{min}}$.
+   - **LOS (Loss of Signal)**: Setting crossing of the geometric horizon ($El = 0^\circ$).
+   - The default $10^\circ$ minimum-elevation setting filters passes by their peak elevation; it does not shift AOS or LOS.
 4. **Optical Visibility Condition**:
    $$\text{Solar Elevation}_{\text{obs}} \le -6.0^\circ \quad \land \quad \text{Satellite illuminated by Sun (not eclipsed)}$$
 
@@ -90,9 +91,19 @@ graph TD
 
 - **Dual-Partitioning Scheme**: Storage in `data/parquet_lake/` partitioned by `orbit_regime` (LEO, MEO, GEO, HEO) and `object_type` (PAYLOAD, DEBRIS, ROCKET BODY).
 - **Storage Efficiency Results**:
-  - **Raw CSV**: $\approx 100\%$ baseline size
-  - **Parquet (Snappy)**: $\approx 18\%$ baseline size (**5.5x compression**, **82% storage savings**)
-  - **Parquet (Gzip)**: $\approx 12\%$ baseline size (**8.3x compression**)
+  - **Raw CSV**: 7.68 MB baseline for 50,000 records
+  - **Parquet (Snappy)**: 5.00 MB for 50,000 records (**1.54x compression**, **35% storage savings**)
+  - **Parquet (Gzip)**: 3.68 MB for 50,000 records (**2.09x compression**, **about 52% storage savings**)
+- **Scaling Results (synthetic, local Spark)**:
+
+  | Records | Pipeline time | Throughput |
+  | ---: | ---: | ---: |
+  | 20,000 | 3.740 s | 5,347 records/s |
+  | 50,000 | 8.930 s | 5,599 records/s |
+  | 100,000 | 18.110 s | 5,521 records/s |
+  | 250,000 | 45.292 s | 5,519 records/s |
+
+  These saved results do not demonstrate multi-node scaling or performance at one million records. Benchmark files do not include host/runtime metadata, and results can vary by machine.
 - **Distributed Analytics**:
   - Debris altitude distribution in 50km shells.
   - Keplerian orbital profile validation: $v \approx \sqrt{\frac{GM}{r}}$.
@@ -104,7 +115,7 @@ graph TD
 
 ### 1. Prerequisites
 - Python 3.10+
-- Java 8, 11, or 17 (Required by Apache Spark / Py4J)
+- Java 17 or newer (required by PySpark 4.x; PySpark 3.5 supports Java 8, 11, or 17)
 
 ### 2. Install Dependencies
 ```bash

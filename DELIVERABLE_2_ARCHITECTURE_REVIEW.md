@@ -196,10 +196,10 @@ classDiagram
 3. **Pass Event Detection & Solar Lighting Classification**:
    - The engine iterates through time intervals, refining the exact horizon entry (AOS), culmination (TCA), and horizon exit (LOS).
    - The solar sub-point algorithm calculates observer solar zenith angle and verifies if the satellite is in direct sunlight or Earth's shadow umbra ($r_{\perp} \le R_{\oplus}$).
-4. **Massive Distributed Ingestion & Parquet Partitioning**:
-   - PySpark distributes the generation and processing of millions of orbital position points across worker cores.
-   - The DataFrame is partitioned by `orbit_regime` (LEO, MEO, GEO, HEO) and `object_type` (PAYLOAD, DEBRIS, ROCKET BODY), written using Snappy/Gzip columnar compression.
-5. **Distributed Spark SQL Analytics & Dashboard Rendering**:
+4. **Historical Ingestion & Parquet Partitioning**:
+   - PySpark runs in local mode (`local[*]`) and supports chunked generation and processing of configurable historical datasets.
+   - The DataFrame is partitioned by `orbit_regime` (LEO, MEO, GEO, HEO) and `object_type` (PAYLOAD, DEBRIS, ROCKET BODY), written using Snappy/Gzip columnar compression. The saved scaling benchmark covers synthetic datasets through 250,000 records; multi-node scaling has not been evaluated.
+5. **Spark SQL Analytics & Dashboard Rendering**:
    - The Parquet Lake is exposed as an in-memory SQL catalog for high-speed spatial aggregations (e.g. 50km altitude debris bins, velocity-altitude Keplerian validation, fleet ownership).
    - Results are rendered in real time on the Streamlit dashboard using Plotly 3D/2D and Folium cartographic layers.
 
@@ -269,7 +269,7 @@ Ingested from CelesTrak:
 #### A. Distributed Processing Engine: Apache Spark vs. Dask vs. Single-Node Pandas
 - **Selection: Apache Spark (PySpark)**
 - **Justification**:
-  1. *Scalability to Millions of Records*: Single-node Pandas encounters memory bottlenecks when generating and aggregating multi-gigabyte historical orbital trajectories.
+  1. *Configurable Historical Processing*: Chunked PySpark ingestion supports larger datasets than a single in-memory Pandas workflow; the checked-in benchmark measures up to 250,000 synthetic records, not millions.
   2. *Columnar Pruning & Partition Pushdown*: Spark SQL natively optimizes partitioned Parquet directories, reading only relevant orbital regimes during queries.
   3. *Industry Standard for Big Data*: Satisfies the course curriculum requirements for distributed big data architecture.
 
@@ -277,14 +277,15 @@ Ingested from CelesTrak:
 graph LR
     subgraph Storage Comparison
         CSV[Raw CSV: ~100% Size<br>High I/O Overhead<br>No Schema Enforcement]
-        PARQ[Parquet Snappy: ~18% Size<br>5.5x Compression<br>Columnar Predicate Pushdown]
+        PARQ[Parquet Snappy: 65% of CSV<br>1.54x Compression<br>Columnar Predicate Pushdown]
+        GZIP[Parquet Gzip: 48% of CSV<br>2.09x Compression]
     end
 ```
 
 #### B. Storage Format: Partitioned Parquet vs. CSV vs. MongoDB / NoSQL
 - **Selection: Dual-Partitioned Parquet (`orbit_regime`, `object_type`)**
 - **Justification**:
-  1. *Compression Efficiency*: Parquet with Snappy compression reduces disk usage by **82%** compared to uncompressed CSVs while enabling high-throughput decompression.
+  1. *Compression Efficiency*: In the saved 50,000-record benchmark, Snappy reduced the CSV size by **35%** and Gzip by **about 52%**; Snappy also wrote faster than Gzip in that run. These dataset-specific measurements are not universal ratios.
   2. *Splittable & Distributed*: Parquet files are splittable across Spark worker threads without whole-file scanning.
   3. *Type Safety*: Embedded schema prevents data corruption in numerical orbital parameters (inclination, velocity, altitude).
 
@@ -346,8 +347,8 @@ gantt
 | **TLE Checksum & Formatting** | Automated Checksum Unit Tests | $100\%$ valid modulo 10 checksum compliance on standard NORAD TLEs. | [`tests/test_data_quality.py`](tests/test_data_quality.py:1) |
 | **Coordinate Calculations** | Geodetic & Topocentric Range Bounds | Altitude within physical orbit bounds ($160 - 45,000\text{ km}$), Elevation within $[-90^\circ, +90^\circ]$. | [`tests/test_orbital_engine.py`](tests/test_orbital_engine.py:1) |
 | **Spark Lake Persistence** | Spark DataFrame Count & Schema Validation | Spark successfully writes and reads partitioned Parquet partitions without data loss. | [`tests/test_spark_pipeline.py`](tests/test_spark_pipeline.py:1) |
-| **Pass Prediction Accuracy** | Residual Validation against Ephemeris | Mean Absolute Error (MAE) for Latitude/Longitude $< 0.1^\circ$, Altitude error $< 2\text{ km}$. | [`tests/test_validation.py`](tests/test_validation.py:1) |
-| **Scalability & Throughput** | Multi-Scale Spark Generator Benchmark | Pipeline generates $> 20,000\text{ records/sec}$ and Parquet achieves $> 5\text{x}$ compression ratio. | [`src/big_data_pipeline/scalability_benchmark.py`](src/big_data_pipeline/scalability_benchmark.py:1) |
+| **Pass Prediction Accuracy** | Skyfield cross-checks and optional residual comparison with N2YO | Project target: latitude/longitude MAE $< 0.1^\circ$ and altitude MAE $< 2\text{ km}$. The comparator's pass flag checks latitude and altitude only; no live N2YO residual run is archived, and its offline reference is synthetic. | [`tests/test_orbital_engine.py`](tests/test_orbital_engine.py:1), [`tests/test_validation.py`](tests/test_validation.py:1) |
+| **Scalability & Throughput** | Saved synthetic Spark benchmark | Checked-in results cover 20,000–250,000 records at 5,347–5,599 records/s. At 50,000 records, compression is 1.54× (Snappy) and 2.09× (Gzip). These are local-mode results; earlier targets of 20,000 records/s and 5× compression are not met. | [`src/big_data_pipeline/scalability_benchmark.py`](src/big_data_pipeline/scalability_benchmark.py:1), [`data/benchmarks/scaling_benchmark.json`](data/benchmarks/scaling_benchmark.json), [`data/benchmarks/storage_efficiency.json`](data/benchmarks/storage_efficiency.json) |
 
 ---
 
@@ -369,9 +370,9 @@ gantt
 
 | ID | Risk Description | Severity | Probability | Impact | Mitigation Strategy |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **R1** | **External API Rate Limiting & Outages**<br>N2YO has strict call limits (1000/day); CelesTrak may experience intermittent network latency. | **HIGH** | Medium | High | • Implemented client-side throttling (0.5s interval).<br>• Local file-backed cache with 24h TTL in `data/raw/`.<br>• Bundled offline fallback dataset ([`src/data_ingestion/sample_data_loader.py`](src/data_ingestion/sample_data_loader.py)). |
+| **R1** | **External API Rate Limiting & Outages**<br>Published endpoint quotas can limit N2YO requests; CelesTrak may experience intermittent network latency. | **HIGH** | Medium | High | • Implemented client-side throttling (0.5s interval).<br>• Local file-backed cache with 24h TTL in `data/raw/`.<br>• Bundled offline fallback dataset ([`src/data_ingestion/sample_data_loader.py`](src/data_ingestion/sample_data_loader.py)). |
 | **R2** | **Front-End Rendering Bottlenecks**<br>Plotting millions of historical points directly in the web browser freezes the DOM and crashes UI sessions. | **HIGH** | High | High | • Server-side aggregation and binning via Spark SQL.<br>• Data sampling (e.g., 2,000 points) for scatter/trajectory views.<br>• Vectorized plotting through Plotly WebGL and Folium polyline downsampling. |
-| **R3** | **Spark Memory Overhead & Out-Of-Memory (OOM)**<br>Local Spark JVM memory exhaustion during high-volume DataFrame creation ($1\text{M}+$ records). | **MEDIUM** | Medium | High | • Batch-chunked generation (`chunk_size=25,000`).<br>• PySpark Arrow optimization enabled (`spark.sql.execution.arrow.pyspark.enabled=true`).<br>• Configured shuffle partitions (`spark.sql.shuffle.partitions=4`) and explicit GC. |
+| **R3** | **Spark Memory Overhead & Out-Of-Memory (OOM)**<br>Local Spark JVM memory exhaustion during high-volume DataFrame creation. | **MEDIUM** | Medium | High | • Batch-chunked generation (`chunk_size=25,000`).<br>• PySpark Arrow optimization enabled (`spark.sql.execution.arrow.pyspark.enabled=true`).<br>• Configured shuffle partitions (`spark.sql.shuffle.partitions=4`). |
 | **R4** | **Orbital Drift & TLE Ephemeris Degradation**<br>TLEs age over time (especially for LEO satellites affected by atmospheric drag), degrading pass prediction accuracy. | **MEDIUM** | High | Medium | • Automated TLE age detection.<br>• SGP4 validation comparator quantifying positional delta residuals against fresh reference ephemeris. |
 | **R5** | **JVM / Python Compatibility Issues**<br>Missing Java JDK or mismatched Python worker environments in PySpark. | **LOW** | Low | High | • Explicit `PYSPARK_PYTHON` and `PYSPARK_DRIVER_PYTHON` environment binding.<br>• Automated compatibility verification in `SparkSessionManager`. |
 
@@ -389,10 +390,10 @@ When a satellite TLE or SATCAT query is executed:
 To eliminate the performance penalty of Python-to-Java serialization during massive data generation:
 - Record generation is vectorized using NumPy.
 - Structured Pandas DataFrames are converted into PySpark DataFrames via Apache Arrow zero-copy memory transport.
-- Parquet partitions are streamed directly to disk in chunks, keeping peak resident JVM memory below $1.5\text{ GB}$.
+- The regular dataset generator writes configurable chunks to Parquet partitions. Arrow is enabled in the Spark session; the saved benchmark does not measure peak memory.
 
 ---
 
 ## 6. Conclusion
 
-The Deliverable 2 architecture bridges orbital physics, real-time REST data ingestion, and distributed Big Data processing into a production-grade platform. By leveraging SGP4 analytic propagation, Apache Spark partitioned Parquet lakes, and interactive visualization tools, the platform provides scalable satellite pass prediction, space debris analytics, and measurable storage efficiency benchmarks.
+The Deliverable 2 architecture combines orbital propagation, REST data ingestion, local Spark processing, partitioned Parquet storage, and interactive visualization. The checked-in synthetic benchmarks demonstrate storage and throughput behavior through 250,000 records on a single host; larger-scale and multi-node performance, as well as real-world prediction residuals, remain to be measured.
