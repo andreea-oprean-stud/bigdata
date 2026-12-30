@@ -393,71 +393,88 @@ python run_cli.py --stats
 
 ## 5. Experimental Setup and Evaluation
 
-_Presents how the system was measured and what the measurements show. This is the evidence section that answers the research question._
+This section reports the checked-in benchmark snapshots in `data/benchmarks/` and the automated test run performed for this report. The benchmarks use synthetic data and a single local Spark process; they do not establish multi-node scaling or real-world orbit prediction accuracy.
 
 ### 5.1 Experimental Environment
-_Hardware, OS, and Python/Spark/Java versions._
+
+The tests were run on Windows 11 with Python 3.15.2, PySpark 4.3.0, Java 27.0.1.1, 12 logical CPU cores and approximately 16 GB of RAM. The benchmark JSON files do not record their run date, host, or software versions, so this environment describes the test run and cannot be confirmed as the original benchmark environment. Spark is configured with `local[*]`, a 2 GB driver-memory setting and four shuffle partitions.
 
 ### 5.2 Datasets
-_Live TLEs, SATCAT catalog and synthetic historical records: volumes and distribution across regimes and object types._
+
+The scaling snapshot contains synthetic datasets of 20,000, 50,000, 100,000 and 250,000 records. The storage snapshot compares 50,000 generated records. Synthetic generation assigns records using configured weights of 70% LEO, 15% MEO, 12% GEO and 3% HEO, and 55% payload, 35% debris and 10% rocket body; these are generation parameters, not observed real-catalog proportions. Real CelesTrak TLE/SATCAT ingestion is implemented, but the benchmark snapshots do not measure it.
 
 ### 5.3 Evaluation Methodology
-_Metrics and acceptance criteria: positional error (MAE/RMSE), records/sec, compression ratio, test coverage._
+
+The scaling benchmark reports total pipeline throughput as record count divided by generation time plus DataFrame creation and Parquet write time. It also records Spark aggregation and debris-filter query latency. The storage benchmark compares CSV with regime/type-partitioned Parquet using Snappy and Gzip, recording file size and write time. The orbital tests compare coordinates and pass events with Skyfield; the validation comparator reports MAE/RMSE against N2YO when available and otherwise uses a perturbed local SGP4 baseline. The project targets latitude/longitude MAE below 0.1° and altitude MAE below 2 km. The comparator's `validation_passed` flag checks latitude and altitude, but not longitude. Offline-baseline residuals are not evidence of real-world prediction accuracy.
 
 ### 5.4 Pass Prediction Accuracy Results
-_Residuals vs. N2YO and reference ephemeris; effect of TLE age on accuracy._
 
-| Metric | Target | Measured |
+No N2YO residual report or measured error-versus-TLE-age series is saved with the benchmark artifacts, so numerical real-world accuracy results cannot be reported. The offline validation fallback perturbs local predictions and is intended to exercise the comparison workflow, not to establish accuracy. The automated orbital tests independently compare the same ISS TLE against Skyfield at eight times across a day and compare pass events; the tests require coordinate agreement within their specified tolerances and AOS/TCA/LOS timing within two seconds.
+
+| Metric | Criterion | Archived measurement |
 | :--- | :--- | :--- |
-| Latitude/Longitude MAE | < 0.1° | _TBD_ |
-| Altitude error | < 2 km | _TBD_ |
+| Latitude MAE | < 0.1° | Not archived |
+| Longitude MAE | < 0.1° | Not archived |
+| Altitude MAE | < 2 km | Not archived |
 
 ### 5.5 Storage Efficiency Results
-_Raw CSV vs. Snappy Parquet vs. Gzip Parquet (source: `data/benchmarks/storage_efficiency.json`)._
 
-| Format | Relative Size | Compression Ratio |
-| :--- | :--- | :--- |
-| Raw CSV | ~100% | 1x |
-| Parquet (Snappy) | ~18% | ~5.5x |
-| Parquet (Gzip) | ~12% | ~8.3x |
+The saved 50,000-record comparison shows materially smaller Parquet files than CSV. Snappy writes fastest among the Parquet options in this run; Gzip provides the smallest output.
+
+| Format | Size (MB) | Compression ratio vs. CSV | Write time (s) |
+| :--- | ---: | ---: | ---: |
+| Raw CSV | 7.68 | 1.00× | 2.13 |
+| Parquet (Snappy) | 5.00 | 1.54× | 0.93 |
+| Parquet (Gzip) | 3.68 | 2.09× | 1.24 |
+
+Snappy reduces the CSV footprint by 35.0%; Gzip reduces it by approximately 52.1%. These are results for this generated dataset and partition layout, not universal compression guarantees.
 
 ### 5.6 Scalability and Throughput Results
-_Records/sec across scale points (source: `data/benchmarks/scaling_benchmark.json`); charts and discussion of scaling behaviour._
 
-| Records | Time (s) | Throughput (records/s) |
+Throughput remains near 5.5 thousand records/s across the measured range, with no evidence here of multi-node scaling. The recorded times include synthetic record generation and DataFrame creation/Parquet ingestion, but exclude the separately timed SQL queries.
+
+| Records | Pipeline time (s) | Throughput (records/s) |
 | :--- | :--- | :--- |
-| _TBD_ | _TBD_ | _TBD_ |
+| 20,000 | 3.740 | 5,347 |
+| 50,000 | 8.930 | 5,599 |
+| 100,000 | 18.110 | 5,521 |
+| 250,000 | 45.292 | 5,519 |
+
+Across these same points, the regime aggregation query took 0.50–1.23 s and the debris altitude-bin query took 0.50–1.16 s. The checked-in run reaches 250,000 records; it does not substantiate the earlier 1-million-record benchmark target.
 
 ### 5.7 Analytical Query Results
-_Debris altitude density in 50 km shells, velocity–altitude Keplerian profile, constellation/ownership breakdown._
+
+The analytics module implements regime/object-type counts and mean altitude/velocity, debris counts in configurable altitude bins (50 km by default), owner totals, velocity-versus-altitude sampling and sunlit ratios by regime. The scaling snapshot records execution times for a regime aggregation and a debris altitude-bin query, but does not retain their result rows. Therefore, it supports latency reporting but not a defensible numerical claim about debris-density peaks, fleet rankings or observed real-catalog distributions.
 
 ### 5.8 Software Testing
-_Unit test suites (`test_data_quality`, `test_orbital_engine`, `test_spark_pipeline`, `test_validation`), what each covers and the results._
+
+All 30 tests discovered under `tests/` passed in 46.4 seconds in an isolated temporary data directory. Coverage includes TLE checksum and SATCAT cleaning, SGP4/geodetic/topocentric calculations, Skyfield coordinate and pass comparisons, pass-segmentation and TLE-freshness edge cases, Spark Parquet persistence and analytics, real-constellation ingestion, and validation residual handling. This is a single-machine test result, not a production-load test.
 
 ---
 
 ## 6. Discussion
 
-_Interprets the results, reflects on the decisions made and is honest about weaknesses._
-
 ### 6.1 Interpretation of Results
-_What the results say about the research question._
+
+The implementation demonstrates a complete local workflow: orbital elements can be propagated into location-specific pass predictions, while historical records can be queried with Spark and stored in partitioned Parquet. The measured storage results favor Parquet over CSV for this sample, and throughput is stable across the tested 20,000–250,000 record range. These results support the feasibility of the proposed workflow at the tested scale, but do not prove million-record performance, multi-node scalability, or real-world pass accuracy.
 
 ### 6.2 Design Trade-offs and Lessons Learned
-_Engineering decisions, what worked and what did not._
+
+Partitioned Parquet and Spark SQL suit repeated grouped and filtered queries, while the CSV baseline remains useful for transparent comparison. Snappy is the faster write choice in the saved storage run (0.93 s versus 1.24 s for Gzip); Gzip saves a further 1.32 MB at the cost of additional write time. The local `local[*]` Spark configuration avoids cluster setup and uses available local parallelism, but results remain bounded by one host. Chunked writes are used by normal dataset generation to limit batch size; the scaling benchmark itself builds each measured scale point as one generated chunk and one Pandas DataFrame, so it does not measure the chunked path at every scale. Separating the two performance claims is important when interpreting its throughput.
 
 ### 6.3 Risks Encountered and Mitigations
 
 | Risk | Impact | Mitigation Applied |
 | :--- | :--- | :--- |
-| API rate limits / outages | _TBD_ | Throttling, 24h cache, offline fallback |
-| UI rendering bottlenecks | _TBD_ | Server-side aggregation, sampling |
-| Spark memory overhead | _TBD_ | Chunked generation, Arrow, tuned shuffle partitions |
-| TLE aging | _TBD_ | Age detection, validation comparator |
-| JVM/Python compatibility | _TBD_ | Explicit env binding, startup checks |
+| API rate limits / outages | Live catalog updates or N2YO comparisons may be unavailable; cached TLEs may be stale. | CelesTrak file cache with a 24-hour TTL, bundled sample fallback, and N2YO as an optional reference. |
+| UI rendering bottlenecks | Large result sets can increase query and chart rendering latency. | Use Spark-side aggregation and bounded/sampled outputs where implemented; the dashboard remains a local application. |
+| Spark memory overhead | Large single-host DataFrames can exhaust driver or JVM memory. | Normal synthetic generation writes configurable chunks; Arrow is enabled and shuffle partitions are configured. The saved benchmark does not include memory measurements. |
+| TLE aging | Propagation error can grow as elements age, especially for LEO objects. | The engine reports orbit-dependent TLE freshness and the comparator can compare against N2YO when available; no error-versus-age experiment is archived. |
+| JVM/Python compatibility | A mismatched Java runtime or Spark worker interpreter can prevent startup. | Spark binds driver and worker Python to the active interpreter; on Windows the manager searches for Java 17+ when needed. The tests passed on the environment listed in Section 5.1. |
 
 ### 6.4 Limitations
-_Synthetic historical data, single-node Spark, SGP4 accuracy decay with TLE age, dependence on external APIs._
+
+Most performance evidence here comes from synthetic data whose distributions are imposed by the generator rather than sampled from the full NORAD catalog. Spark runs in local mode, the largest archived scale point is 250,000 records, and the benchmark snapshots omit hardware/runtime provenance. The stored results contain no analytical result rows or real N2YO residuals. Pass predictions depend on TLE epoch and quality, and the system does not model local obstructions, weather, apparent brightness or radio-link quality. External data freshness is limited by service availability and cache age.
 
 ---
 
